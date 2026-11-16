@@ -82,6 +82,7 @@ static HashMapNode* rgm_hash_map_node_create(Arena* _arena, uint64_t _hash,
                                              uint32_t* _outOffset)
 {
     uint64_t total = sizeof(HashMapNode) + _keyLen;
+    ArenaSavePoint mark = _arena->m_pos; /* == rgArenaSave on this live arena, minus the call. */
     HashMapNode* node = (HashMapNode*)rgArenaAllocAligned(_arena, total, RGM_CACHE_LINE);
     if (node == 0)
     {
@@ -94,10 +95,10 @@ static HashMapNode* rgm_hash_map_node_create(Arena* _arena, uint64_t _hash,
     uint64_t off = (uint64_t)((uint8_t*)node - _arena->m_base);
     if (off > UINT32_MAX)
     {
-        /* Roll the allocation back so repeated Puts on a >4 GiB-full arena
-         * don't keep advancing the high-water mark (alignment padding is
-         * not recovered; see rgArenaPop). */
-        rgArenaPop(_arena, total);
+        /* Roll the allocation (and its alignment padding) back so repeated
+         * Puts on a >4 GiB-full arena don't keep advancing the high-water
+         * mark. */
+        rgArenaRestore(_arena, mark);
         return 0;
     }
     *_outOffset = (uint32_t)off;
@@ -148,13 +149,13 @@ static RGM_FORCEINLINE int rgm_map_is_live(const HashMap* _map)
  * (compiler emits memset / rep stosq). */
 int32_t rgHashMapInit(HashMap* _map, Arena* _arena)
 {
-    if (_map == 0 || _arena == 0 || _arena->m_base == 0)
+    if (_map == 0 || _arena == 0 || _arena->m_base == 0 || rgArenaIsGrowable(_arena))
     {
         return RGM_ERROR_ERR_INVALID;
     }
-    _map->m_arena = _arena;
 
-    if (rgArenaUsed(_arena) == 0)
+    const uint32_t ownsSentinel = rgArenaUsed(_arena) == 0;
+    if (ownsSentinel)
     {
         /* Reserve the first cache line so the first node we ever
          * allocate lands at offset 64, not 0. The sentinel allocation
@@ -182,6 +183,9 @@ int32_t rgHashMapInit(HashMap* _map, Arena* _arena)
         }
     }
 
+    /* Bound only after the sentinel step: a failed Init leaves *_map untouched (documented). */
+    _map->m_arena = _arena;
+    _map->m_ownsSentinel = ownsSentinel;
 #if RG_HASH_USE_TOP_INDEX
     uint64_t i;
     for (i = 0; i < RG_HASH_TOP_SIZE; ++i)
@@ -235,7 +239,9 @@ typedef struct rgm_hash_map_persist_header
 
 int32_t rgHashMapSave(HashMap* _map)
 {
-    if (!rgm_map_is_live(_map))
+    /* A read-only view cannot take the header / index writes below. A map
+     * that borrowed an already-used arena must not overwrite its prefix. */
+    if (!rgm_map_is_live(_map) || _map->m_arena->m_readOnly || !_map->m_ownsSentinel)
     {
         return RGM_ERROR_ERR_INVALID;
     }
@@ -243,9 +249,9 @@ int32_t rgHashMapSave(HashMap* _map)
     Arena*   arena = _map->m_arena;
     uint8_t* base  = arena->m_base;
 
-    /* The map must own the offset-0 sentinel (i.e. it was Init'd on a fresh
-     * arena). If nothing has been allocated, there is no sentinel to park
-     * the header in. */
+    /* Ownership was established by Init on a fresh arena or by Open. The
+     * used-byte count alone cannot distinguish a sentinel from caller data
+     * or another map's header. The sentinel must still be in the used region. */
     if (rgArenaUsed(arena) < RGM_CACHE_LINE)
     {
         return RGM_ERROR_ERR_INVALID;
@@ -254,23 +260,28 @@ int32_t rgHashMapSave(HashMap* _map)
     rgm_hash_map_persist_header* hdr = (rgm_hash_map_persist_header*)base;
 
     /* Reuse the index region across re-saves; allocate it once otherwise. The header bytes may come from
-     * an UNTRUSTED mapped file (OpenShared + Init instead of Open), so the reused offset must be fully
-     * bounds-checked like Open does - without the cap check a hostile m_indexOffset makes the index copy
-     * below a 16 KiB out-of-bounds write. A failed check just falls through to a fresh allocation. */
-    uint64_t cap = rgArenaCapacity(arena);
+     * an UNTRUSTED mapped file (e.g. an externally modified shared mapping), so the reused offset must be fully
+     * bounds-checked like Open does - without the bounds check a hostile m_indexOffset makes the index copy
+     * below a 16 KiB out-of-bounds write. The bound is the ALLOCATED region (used), not the reservation:
+     * an index past the high-water mark would land in uncommitted pages (fault) or in the space the next
+     * Put's nodes are bump-allocated into (silent corruption). Alignment matches what Open requires, so
+     * Save never writes a header Open would reject. A failed check falls through to a fresh allocation. */
+    uint64_t used = rgArenaUsed(arena);
     uint32_t indexOffset;
     if (hdr->m_magic == RGM_HASHMAP_MAGIC
      && hdr->m_version == RGM_HASHMAP_PERSIST_VERSION
      && hdr->m_topBits == RGM_HASH_MAP_INDEX_TOPBITS
      && hdr->m_indexOffset >= RGM_CACHE_LINE
      && hdr->m_indexOffset <= UINT32_MAX
-     && hdr->m_indexOffset <= cap
-     && RGM_HASH_MAP_INDEX_BYTES <= cap - hdr->m_indexOffset)
+     && (hdr->m_indexOffset & 3u) == 0
+     && hdr->m_indexOffset <= used
+     && RGM_HASH_MAP_INDEX_BYTES <= used - hdr->m_indexOffset)
     {
         indexOffset = (uint32_t)hdr->m_indexOffset;
     }
     else
     {
+        ArenaSavePoint mark = rgArenaSave(arena);
         void* idx = rgArenaAllocAligned(arena, RGM_HASH_MAP_INDEX_BYTES, 16);
         if (idx == 0)
         {
@@ -279,10 +290,9 @@ int32_t rgHashMapSave(HashMap* _map)
         uint64_t off = (uint64_t)((uint8_t*)idx - base);
         if (off > UINT32_MAX)
         {
-            /* Roll the allocation back so a retried Save doesn't keep
-             * burning arena space (alignment padding is not recovered;
-             * see rgArenaPop). */
-            rgArenaPop(arena, RGM_HASH_MAP_INDEX_BYTES);
+            /* Roll the allocation (and its alignment padding) back so a
+             * retried Save doesn't keep burning arena space. */
+            rgArenaRestore(arena, mark);
             return RGM_ERROR_ERR_NO_MEMORY;
         }
         indexOffset = (uint32_t)off;
@@ -307,14 +317,27 @@ int32_t rgHashMapSave(HashMap* _map)
 #define RGM_HASH_MAP_VALIDATE_MAX_DEPTH 256u
 
 /* Check that the node graph under one index root is safe to walk: every node
- * lies (with its inline key) inside [RGM_CACHE_LINE, _highWater), is 8-byte
- * aligned, and sits at a strictly higher offset than its parent. Nodes are
- * bump-allocated after their parent, so a genuine map always satisfies the
- * ordering, and it rules out cycles. *_budget caps the total node visits at
- * the number of nodes that could fit below _highWater, so a hostile graph
- * that shares children (a DAG) cannot force exponential work: it runs out
- * of budget and is rejected. Returns 1 when valid, 0 otherwise. */
+ * lies (with its inline key) inside [RGM_CACHE_LINE, _highWater), is
+ * cache-line aligned, does not overlap the persisted index region
+ * [_indexOff, _indexEnd), and sits at a strictly higher offset than its
+ * parent. Nodes are bump-allocated after their parent, so a genuine map
+ * always satisfies the ordering, and it rules out cycles. *_budget caps the
+ * total node visits at the number of nodes that could fit below _highWater,
+ * so a hostile graph that shares children (a DAG) cannot force exponential
+ * work: it runs out of budget and is rejected. Returns 1 when valid, 0
+ * otherwise.
+ *
+ * Why alignment + index overlap matter: validation is a one-shot snapshot,
+ * but the opened map keeps WRITING into the file's nodes (Put publishes
+ * child slots, callers write values) and Save rewrites the index region.
+ * Genuine nodes are 64-byte aligned (rgm_hash_map_node_create on a
+ * page-aligned arena base) and the fixed part is < 64 bytes, so no write
+ * into one node's fixed fields can land on another node's m_keyLen -- and
+ * no node lives inside the index region. A hostile file violating either
+ * would let a later Put/Save grow a validated m_keyLen past the high-water
+ * mark, turning the next key compare / ForEach into an out-of-bounds read. */
 static int rgm_hash_map_validate_subtree(const uint8_t* _base, uint64_t _highWater,
+                                         uint64_t _indexOff, uint64_t _indexEnd,
                                          uint32_t _root, uint64_t* _budget)
 {
     struct { uint32_t off; uint32_t next; } stack[RGM_HASH_MAP_VALIDATE_MAX_DEPTH];
@@ -327,7 +350,7 @@ static int rgm_hash_map_validate_subtree(const uint8_t* _base, uint64_t _highWat
         /* Validate `off` and push it. */
         if (off < RGM_CACHE_LINE
          || off <= parent
-         || (off & 7u) != 0
+         || (off & (RGM_CACHE_LINE - 1u)) != 0
          || (uint64_t)off + sizeof(HashMapNode) > _highWater
          || *_budget == 0
          || sp == RGM_HASH_MAP_VALIDATE_MAX_DEPTH)
@@ -336,6 +359,12 @@ static int rgm_hash_map_validate_subtree(const uint8_t* _base, uint64_t _highWat
         }
         const HashMapNode* n = (const HashMapNode*)(_base + off);
         if ((uint64_t)n->m_keyLen > _highWater - off - sizeof(HashMapNode))
+        {
+            return 0;
+        }
+        /* [off, off + node + key) must not intersect [_indexOff, _indexEnd). */
+        if ((uint64_t)off < _indexEnd
+         && _indexOff < (uint64_t)off + sizeof(HashMapNode) + n->m_keyLen)
         {
             return 0;
         }
@@ -369,7 +398,7 @@ static int rgm_hash_map_validate_subtree(const uint8_t* _base, uint64_t _highWat
 
 int32_t rgHashMapOpen(HashMap* _map, Arena* _arena)
 {
-    if (_map == 0 || _arena == 0 || _arena->m_base == 0)
+    if (_map == 0 || _arena == 0 || _arena->m_base == 0 || rgArenaIsGrowable(_arena))
     {
         return RGM_ERROR_ERR_INVALID;
     }
@@ -421,7 +450,9 @@ int32_t rgHashMapOpen(HashMap* _map, Arena* _arena)
         for (r = 0; r < nroots; ++r)
         {
             if (index[r] != 0
-             && !rgm_hash_map_validate_subtree(base, hdr->m_highWater, index[r], &budget))
+             && !rgm_hash_map_validate_subtree(base, hdr->m_highWater, hdr->m_indexOffset,
+                                               hdr->m_indexOffset + RGM_HASH_MAP_INDEX_BYTES,
+                                               index[r], &budget))
             {
                 return RGM_ERROR_ERR_FORMAT;
             }
@@ -429,6 +460,7 @@ int32_t rgHashMapOpen(HashMap* _map, Arena* _arena)
     }
 
     _map->m_arena = _arena;
+    _map->m_ownsSentinel = 1;
     rgm_hash_copy_bytes(RGM_HASH_MAP_INDEX_PTR(_map), base + hdr->m_indexOffset,
                         RGM_HASH_MAP_INDEX_BYTES);
     _arena->m_pos = hdr->m_highWater; /* allow appends past the persisted nodes. */
@@ -445,8 +477,13 @@ uint64_t* rgHashMapPut(HashMap* restrict _map, const void* restrict _key,
                        uint64_t _keyLen)
 {
     /* _keyLen > UINT32_MAX is rejected because the node format stores key
-     * length as uint32_t; such a key could never be stored or matched. */
-    if (!rgm_map_is_live(_map) || (_key == 0 && _keyLen != 0) || _keyLen > UINT32_MAX)
+     * length as uint32_t; such a key could never be stored or matched.
+     * A read-only arena is rejected too: a new key cannot be allocated, and
+     * the pointer returned for an EXISTING key would be written through by
+     * the caller (`*v = value`) into read-only pages -- an access violation.
+     * Use rgHashMapGet for lookups on a read-only map. */
+    if (!rgm_map_is_live(_map) || _map->m_arena->m_readOnly
+     || (_key == 0 && _keyLen != 0) || _keyLen > UINT32_MAX)
     {
         return 0;
     }
@@ -533,7 +570,8 @@ uint64_t* rgHashMapGet(HashMap* restrict _map, const void* restrict _key,
  * match), or 0 on bad arguments / arena exhaustion. */
 uint64_t* rgHashMapPutU64(HashMap* restrict _map, uint64_t _key)
 {
-    if (!rgm_map_is_live(_map))
+    /* Read-only arena: see rgHashMapPut. */
+    if (!rgm_map_is_live(_map) || _map->m_arena->m_readOnly)
     {
         return 0;
     }
@@ -730,7 +768,7 @@ int32_t rgHashMapPutBatchU64(HashMap* restrict _map,
                              uint32_t _count)
 {
     if (_map == 0 || _map->m_arena == 0 || _map->m_arena->m_base == 0
-     || _keys == 0 || _values == 0)
+     || _map->m_arena->m_readOnly || _keys == 0 || _values == 0)
     {
         return RGM_ERROR_ERR_INVALID;
     }
@@ -745,7 +783,8 @@ int32_t rgHashMapPutBatchU64(HashMap* restrict _map,
         uint32_t i;
         for (i = done; i < done + n; ++i)
         {
-            /* Args are validated above, so a 0 here means arena exhaustion. */
+            /* Args (and arena writability) are validated above, so a 0 here
+             * means arena exhaustion. */
             uint64_t* slot = rgHashMapPutU64(_map, _keys[i]);
             if (slot == 0)
             {
@@ -768,6 +807,19 @@ int32_t rgHashMapGetBatchU64(HashMap* restrict _map,
      || _keys == 0 || _outValues == 0)
     {
         return RGM_ERROR_ERR_INVALID;
+    }
+
+    /* Tiny batches cannot fill the 32-lane pipeline; skip its scratch setup and scans. */
+    if (_count <= 4u)
+    {
+        int32_t hits = 0;
+        for (uint32_t i = 0; i < _count; ++i)
+        {
+            uint64_t* value = rgHashMapGetU64(_map, _keys[i]);
+            if (value) { _outValues[i] = *value; ++hits; }
+            if (_outFound) _outFound[i] = value != 0;
+        }
+        return hits;
     }
 
     /* 64-bit accumulator: _count is u32, so > 2^31 hits in one call would overflow a plain int32

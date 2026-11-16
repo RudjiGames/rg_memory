@@ -134,9 +134,13 @@ int32_t rgDenseListCreateFromMemory(void* _buffer, uint64_t _bufferSize,
         return RGM_ERROR_ERR_TOO_SMALL;
     }
 
-    /* 16-byte alignment is required so block N inherits it for every N. */
-    RGM_ASSERT(((uintptr_t)_buffer & 15u) == 0
-               && "rgDenseListCreateFromMemory: buffer must be 16-byte aligned");
+    /* 16-byte alignment is required so block N inherits it for every N.
+     * Checked in release too: a misaligned buffer would silently hand out
+     * blocks that break the documented 16-byte guarantee. */
+    if (((uintptr_t)_buffer & 15u) != 0)
+    {
+        return RGM_ERROR_ERR_INVALID;
+    }
 
     rgm_denselist_install(_list, (uint8_t*)_buffer, (uint32_t)bs, _maxBlocks);
     return RGM_ERROR_OK;

@@ -130,15 +130,24 @@ int32_t rgHashIndexPutH(HashIndex* restrict _idx, Arena* restrict _arena,
     rgm_atomic_i64* slot  = (rgm_atomic_i64*)RGM_HASH_INDEX_ROOT(_idx, _h1);
     uint64_t        cur   = (uint64_t)rgm_atomic_load_i64(slot);
     uint32_t        round = 0;
+    HashIndexNode*  spare = 0;  /* allocated, lost a CAS, never published. */
+    uint64_t        mark  = 0;  /* arena position before `spare` was allocated. */
 
     for (;;)
     {
         if (cur == 0)
         {
-            HashIndexNode* node = rgm_hash_index_node_create(_arena, _h1, _h2, _value);
+            /* Reuse a node that lost an earlier CAS in this call (it was never
+             * published) instead of leaking it and allocating another. */
+            HashIndexNode* node = spare;
             if (node == 0)
             {
-                return RGM_ERROR_ERR_NO_MEMORY;
+                mark = rgArenaSave(_arena);
+                node = rgm_hash_index_node_create(_arena, _h1, _h2, _value);
+                if (node == 0)
+                {
+                    return RGM_ERROR_ERR_NO_MEMORY;
+                }
             }
             uint64_t desired = (uint64_t)(uintptr_t)node;
 
@@ -151,6 +160,7 @@ int32_t rgHashIndexPutH(HashIndex* restrict _idx, Arena* restrict _arena,
             {
                 return RGM_ERROR_OK;
             }
+            spare = node;
             cur = (uint64_t)prior;
             /* Fall through to match-or-descend with `cur` populated. */
         }
@@ -160,6 +170,12 @@ int32_t rgHashIndexPutH(HashIndex* restrict _idx, Arena* restrict _arena,
         {
             /* Match -- overwrite value atomically. */
             rgm_atomic_store_i64((rgm_atomic_i64*)&n->m_value, (int64_t)_value);
+            if (spare != 0)
+            {
+                /* A racing writer published this entry first: roll the unpublished
+                 * node (this arena's latest allocation, single writer per arena) back. */
+                rgArenaRestore(_arena, mark);
+            }
             return RGM_ERROR_OK;
         }
 
@@ -380,6 +396,19 @@ int32_t rgHashIndexGetBatchH(HashIndex* restrict _idx,
     if (_idx == 0 || _h1s == 0 || _h2s == 0 || _outValues == 0)
     {
         return RGM_ERROR_ERR_INVALID;
+    }
+
+    /* Reuse the scalar acquire loads without setting up a mostly empty 32-lane pipeline. */
+    if (_count <= 4u)
+    {
+        int32_t hits = 0;
+        for (uint32_t i = 0; i < _count; ++i)
+        {
+            int found = rgHashIndexGetH(_idx, _h1s[i], _h2s[i], &_outValues[i]) == RGM_ERROR_OK;
+            hits += found;
+            if (_outFound) _outFound[i] = found;
+        }
+        return hits;
     }
 
     /* 64-bit accumulator: _count is u32, so > 2^31 hits would overflow int32 (negative return

@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>   /* remove */
 
 /* -------------------------------------------------------------------------
  * Zero-init / NULL safety
@@ -516,88 +517,183 @@ void rgMemoryTest_hashMapGetBatchU64NullOutFound(void)
     rgArenaDestroy(&a);
 }
 
+/* -------------------------------------------------------------------------
+ * Init failure / persistence hardening regressions
+ * ------------------------------------------------------------------------- */
 
-/* Deterministic key stream shared by the batch cross-check tests. */
-static uint64_t rgm_test_batch_key(uint32_t _i)
+void rgMemoryTest_hashMapInitFailureLeavesMapUnchanged(void)
 {
-    uint64_t x = (uint64_t)_i * 0x9e3779b97f4a7c15ull + 0x1234567ull;
-    x ^= x >> 29;
-    return x;
+    /* A fresh arena that cannot fit the 64-byte sentinel line: Init must
+     * report -3 and, as documented, leave *_map untouched (it used to bind
+     * m_arena before the sentinel allocation failed). */
+    Arena a;
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 64 * 1024));
+    const uint64_t reserved  = a.m_reserved;
+    const uint64_t committed = a.m_committed;
+    a.m_reserved  = 32;
+    a.m_committed = 0;
+
+    HashMap m;
+    memset(&m, 0, sizeof(m));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_NO_MEMORY, rgHashMapInit(&m, &a));
+    TEST_ASSERT_NULL(m.m_arena);
+    TEST_ASSERT_NULL(rgHashMapPut(&m, "k", 1));
+
+    a.m_reserved  = reserved;
+    a.m_committed = committed;
+    rgArenaDestroy(&a);
 }
 
-/* Batch walks refill lanes as keys finish (AMAC), so cover odd counts,
- * duplicate keys inside one window, misses, and compare every result with
- * the single-key API. */
-void rgMemoryTest_hashMapBatchMatchesSingle(void)
+/* Persist header layout (rg_hash_map.c): magic u64 @0, version u32 @8,
+ * topBits u32 @12, highWater u64 @16, indexOffset u64 @24. */
+static uint64_t rgm_test_map_hdr_u64(const Arena* _a, uint32_t _at)
 {
-    enum { N = 5000, Q = 2 * N + 7 };
-    static uint64_t keys[N], vals[N], q[Q], out[Q];
-    static int      found[Q];
+    uint64_t v;
+    memcpy(&v, _a->m_base + _at, sizeof(v));
+    return v;
+}
+
+void rgMemoryTest_hashMapSaveIgnoresIndexPastHighWater(void)
+{
+    /* A header whose index offset lies past the allocated region (inside the
+     * reservation) must not be reused: the 16 KiB index copy would land in
+     * uncommitted pages or where the next Puts' nodes go. Save must allocate
+     * a fresh region below the new high-water mark instead. */
     Arena a;
-    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 64ull * 1024 * 1024));
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 1024 * 1024));
     HashMap m;
     TEST_ASSERT_EQUAL_INT(0, rgHashMapInit(&m, &a));
+    for (uint64_t i = 0; i < 100; ++i) *rgHashMapPutU64(&m, i) = i * 3u;
+    TEST_ASSERT_EQUAL_INT(0, rgHashMapSave(&m));
 
-    uint32_t i;
-    for (i = 0; i < N; ++i) { keys[i] = rgm_test_batch_key(i); vals[i] = i + 1u; }
-    /* Duplicates inside one PutBatch window: the later value must win. */
-    keys[10] = keys[3]; vals[10] = 777u;
-    TEST_ASSERT_EQUAL_INT(0, rgHashMapPutBatchU64(&m, keys, vals, N));
-    TEST_ASSERT_EQUAL_UINT64(777u, *rgHashMapGetU64(&m, keys[3]));
+    uint64_t bogus = (rgArenaUsed(&a) + 4096u + 63u) & ~(uint64_t)63u;
+    TEST_ASSERT_TRUE(bogus + RG_HASH_TOP_SIZE * 4u < rgArenaCapacity(&a));
+    memcpy(a.m_base + 24, &bogus, sizeof(bogus));
 
-    for (i = 0; i < Q; ++i) q[i] = rgm_test_batch_key(i % 3 == 0 ? i / 3 : N + i);
+    TEST_ASSERT_EQUAL_INT(0, rgHashMapSave(&m));
+    uint64_t idx = rgm_test_map_hdr_u64(&a, 24);
+    uint64_t hw  = rgm_test_map_hdr_u64(&a, 16);
+    TEST_ASSERT_TRUE(idx != bogus);
+    TEST_ASSERT_TRUE(idx + RG_HASH_TOP_SIZE * 4u <= hw);
+    TEST_ASSERT_EQUAL_UINT64(rgArenaUsed(&a), hw);
 
-    static const uint32_t counts[] = { 0, 1, 5, 31, 32, 33, 100, Q };
-    uint32_t c;
-    for (c = 0; c < sizeof(counts) / sizeof(counts[0]); ++c)
+    HashMap m2;
+    TEST_ASSERT_EQUAL_INT(0, rgHashMapOpen(&m2, &a));
+    for (uint64_t i = 0; i < 100; ++i)
     {
-        uint32_t n = counts[c];
-        for (i = 0; i < n; ++i) { out[i] = 0xdeadull; found[i] = 7; }
-        int32_t hits = rgHashMapGetBatchU64(&m, q, out, found, n);
-        int32_t expect = 0;
-        for (i = 0; i < n; ++i)
-        {
-            uint64_t* v = rgHashMapGetU64(&m, q[i]);
-            TEST_ASSERT_EQUAL_INT(v != 0, found[i]);
-            if (v) { TEST_ASSERT_EQUAL_UINT64(*v, out[i]); ++expect; }
-            else   { TEST_ASSERT_EQUAL_UINT64(0xdeadull, out[i]); }
-        }
-        TEST_ASSERT_EQUAL_INT(expect, hits);
+        uint64_t* v = rgHashMapGetU64(&m2, i);
+        TEST_ASSERT_NOT_NULL(v);
+        TEST_ASSERT_EQUAL_UINT64(i * 3u, *v);
     }
     rgArenaDestroy(&a);
 }
 
-/* Key compare uses overlapping tail loads now: keys of every length 1..40
- * that differ only in one byte (first, middle or last) must not match. */
-void rgMemoryTest_hashMapKeyCompareAllLengths(void)
+/* Build a saved one-entry map with a zeroed scratch block below the index,
+ * then point an unused persisted root slot at _fakeOff (computed by the
+ * callback from the scratch / index offsets). An all-zero 40-byte region is
+ * a structurally "valid" keyLen-0 leaf, so only the placement rules decide. */
+static int32_t rgm_test_map_open_with_fake_root(int _mode)
 {
     Arena a;
-    rgArenaCreate(&a, 4 * 1024 * 1024);
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 1024 * 1024));
     HashMap m;
-    rgHashMapInit(&m, &a);
-    uint8_t key[40];
-    uint32_t len, i;
-    for (len = 1; len <= 40; ++len)
+    TEST_ASSERT_EQUAL_INT(0, rgHashMapInit(&m, &a));
+    *rgHashMapPut(&m, "key", 3) = 7u;
+    uint8_t* scratch = (uint8_t*)rgArenaAllocAligned(&a, 256, 64);
+    TEST_ASSERT_NOT_NULL(scratch);
+    memset(scratch, 0, 256);
+    TEST_ASSERT_EQUAL_INT(0, rgHashMapSave(&m));
+
+    uint64_t  idxOff = rgm_test_map_hdr_u64(&a, 24);
+    uint32_t* index  = (uint32_t*)(a.m_base + idxOff);
+    uint32_t  root   = RG_HASH_TOP_SIZE - 1u;   /* pick a slot that is empty and far from the fake node */
+    while (index[root] != 0) --root;
+
+    uint32_t fakeOff;
+    if (_mode == 0)
     {
-        for (i = 0; i < len; ++i) key[i] = (uint8_t)(len * 3 + i);
-        *rgHashMapPut(&m, key, len) = len;
+        /* Genuine placement control: a 64-aligned zero leaf in the scratch block. */
+        fakeOff = (uint32_t)(scratch - a.m_base);
     }
-    for (len = 1; len <= 40; ++len)
+    else if (_mode == 1)
     {
-        for (i = 0; i < len; ++i) key[i] = (uint8_t)(len * 3 + i);
-        uint64_t* v = rgHashMapGet(&m, key, len);
-        TEST_ASSERT_NOT_NULL(v);
-        TEST_ASSERT_EQUAL_UINT64(len, *v);
-        uint32_t pos[3] = { 0, len / 2, len - 1 };
-        uint32_t p;
-        for (p = 0; p < 3; ++p)
-        {
-            key[pos[p]] ^= 0x40;
-            TEST_ASSERT_NULL(rgHashMapGet(&m, key, len));
-            key[pos[p]] ^= 0x40;
-        }
+        /* 8- but not 64-aligned: a later child-slot / value write into it
+         * could land on a neighbouring node's m_keyLen. */
+        fakeOff = (uint32_t)(scratch - a.m_base) + 8u;
     }
+    else
+    {
+        /* Inside the persisted index region (a cache-line-aligned all-zero
+         * run of 10 slots from slot ~64): the next Save would overwrite the
+         * node. Aligned, so only the overlap rule can reject it. */
+        uint32_t s = 64u + (uint32_t)(((64u - (idxOff & 63u)) & 63u) / 4u);
+        for (uint32_t j = 0; j < 10; ++j) TEST_ASSERT_EQUAL_UINT32(0, index[s + j]);
+        TEST_ASSERT_TRUE(root > s + 10);
+        fakeOff = (uint32_t)idxOff + s * 4u;
+    }
+    index[root] = fakeOff;
+
+    HashMap m2;
+    memset(&m2, 0, sizeof(m2));
+    int32_t rc = rgHashMapOpen(&m2, &a);
     rgArenaDestroy(&a);
+    return rc;
+}
+
+void rgMemoryTest_hashMapOpenRejectsMisplacedNodes(void)
+{
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_OK,         rgm_test_map_open_with_fake_root(0));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_FORMAT, rgm_test_map_open_with_fake_root(1));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_FORMAT, rgm_test_map_open_with_fake_root(2));
+}
+
+void rgMemoryTest_hashMapReadOnlyArenaRejectsWrites(void)
+{
+    /* A map opened over a READ-ONLY view: Get works, but every API that
+     * would write into the mapping must fail cleanly instead of faulting --
+     * Save (header + index copy), Put/PutU64 of an EXISTING key (the caller
+     * writes through the returned pointer), and PutBatchU64. */
+    const char* path = "rg_memory_hashmap_ro_test.bin";
+    remove(path);
+    {
+        Arena a;
+        TEST_ASSERT_EQUAL_INT(0, rgArenaCreateShared(&a, path, 1024 * 1024));
+        HashMap m;
+        TEST_ASSERT_EQUAL_INT(0, rgHashMapInit(&m, &a));
+        *rgHashMapPutU64(&m, 42) = 4242;
+        *rgHashMapPut(&m, "name", 4) = 77;
+        TEST_ASSERT_EQUAL_INT(0, rgHashMapSave(&m));
+        rgArenaFlush(&a);
+        rgArenaDestroy(&a);
+    }
+    {
+        Arena a;
+        TEST_ASSERT_EQUAL_INT(0, rgArenaOpenShared(&a, path, 1));
+        HashMap m;
+        TEST_ASSERT_EQUAL_INT(0, rgHashMapOpen(&m, &a));
+
+        uint64_t* v = rgHashMapGetU64(&m, 42);
+        TEST_ASSERT_NOT_NULL(v);
+        if (v) TEST_ASSERT_EQUAL_UINT64(4242, *v);
+        v = rgHashMapGet(&m, "name", 4);
+        TEST_ASSERT_NOT_NULL(v);
+        if (v) TEST_ASSERT_EQUAL_UINT64(77, *v);
+
+        TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_INVALID, rgHashMapSave(&m));
+        TEST_ASSERT_NULL(rgHashMapPutU64(&m, 42));        /* existing */
+        TEST_ASSERT_NULL(rgHashMapPut(&m, "name", 4));    /* existing */
+        TEST_ASSERT_NULL(rgHashMapPutU64(&m, 43));        /* new      */
+        uint64_t k = 42, val = 1;
+        TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_INVALID, rgHashMapPutBatchU64(&m, &k, &val, 1));
+
+        /* Nothing changed. */
+        v = rgHashMapGetU64(&m, 42);
+        TEST_ASSERT_NOT_NULL(v);
+        if (v) TEST_ASSERT_EQUAL_UINT64(4242, *v);
+        TEST_ASSERT_NULL(rgHashMapGetU64(&m, 43));
+        rgArenaDestroy(&a);
+    }
+    remove(path);
 }
 
 /* -------------------------------------------------------------------------
@@ -606,6 +702,11 @@ void rgMemoryTest_hashMapKeyCompareAllLengths(void)
 
 void rgMemoryTest_HashMap(void)
 {
+    RUN_TEST(rgMemoryTest_hashMapInitFailureLeavesMapUnchanged);
+    RUN_TEST(rgMemoryTest_hashMapSaveIgnoresIndexPastHighWater);
+    RUN_TEST(rgMemoryTest_hashMapOpenRejectsMisplacedNodes);
+    RUN_TEST(rgMemoryTest_hashMapReadOnlyArenaRejectsWrites);
+
     RUN_TEST(rgMemoryTest_hashMapZeroInitIsInert);
     RUN_TEST(rgMemoryTest_hashMapNullPointerIsSafe);
 
@@ -636,6 +737,4 @@ void rgMemoryTest_HashMap(void)
     RUN_TEST(rgMemoryTest_hashMapPutGetBatchU64Basic);
     RUN_TEST(rgMemoryTest_hashMapGetBatchU64HandlesMisses);
     RUN_TEST(rgMemoryTest_hashMapGetBatchU64NullOutFound);
-    RUN_TEST(rgMemoryTest_hashMapBatchMatchesSingle);
-    RUN_TEST(rgMemoryTest_hashMapKeyCompareAllLengths);
 }

@@ -142,6 +142,7 @@ static uint64_t bench_lcg(uint64_t* _state)
 static void bench_make_permutation(uint32_t* _scratch, uint32_t _n, uint64_t _seed)
 {
     uint32_t i;
+    if (_n == 0) return;   /* _n - 1 below would wrap */
     for (i = 0; i < _n; ++i) _scratch[i] = i;
     for (i = _n - 1; i > 0; --i)
     {
@@ -178,12 +179,14 @@ static uint64_t bench_make_value(uint32_t _i)
 static void bench_hash_map_run(uint32_t _n, uint64_t _arenaSize)
 {
     Arena arena;
-    rgArenaCreate(&arena, _arenaSize);
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&arena, _arenaSize));
 
     /* Permutation lives in the same arena -- no separate allocator needed.
      * Allocated FIRST so its bytes don't get pushed around by Puts later. */
     uint32_t* perm = (uint32_t*)rgArenaAllocAligned(
         &arena, (size_t)_n * sizeof(uint32_t), 16);
+    TEST_ASSERT_NOT_NULL(perm);
+    if (perm == NULL) { rgArenaDestroy(&arena); return; }  /* e.g. 32-bit address space */
     bench_make_permutation(perm, _n, 0x9E3779B97F4A7C15ull);
 
     HashMap map;
@@ -274,10 +277,12 @@ void rgMemoryTest_hashMapBenchmark10M(void)
 static void bench_hash_trie_run(uint32_t _n, uint64_t _arenaSize)
 {
     Arena arena;
-    rgArenaCreate(&arena, _arenaSize);
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&arena, _arenaSize));
 
     uint32_t* perm = (uint32_t*)rgArenaAllocAligned(
         &arena, (size_t)_n * sizeof(uint32_t), 16);
+    TEST_ASSERT_NOT_NULL(perm);
+    if (perm == NULL) { rgArenaDestroy(&arena); return; }
     bench_make_permutation(perm, _n, 0x9E3779B97F4A7C15ull);
 
     HashTrie trie;
@@ -563,7 +568,7 @@ static void bench_mt_reader(void* _arg)
 static void bench_mt_reader_batched(void* _arg)
 {
     /* Same workload as bench_mt_reader, but funnelled through the
-     * software-pipelined batch Get. Each batch lets the CPU issue K=8
+     * software-pipelined batch Get. Each batch keeps up to K=32
      * independent cache-line loads per descent level rather than one --
      * the per-thread cost of each Get drops, so the aggregate over 32
      * threads has more headroom before DRAM bandwidth saturates. */
@@ -615,8 +620,8 @@ static void bench_hash_trie_mt_run(uint32_t _target)
            huge_pages_status);
 
     /* One arena per writer. Per-entry footprint for the cache-line-aligned
-     * 4-ary trie: sizeof(HashNode) = 48 B + small key + alignment padding
-     * rounds up to 64 B per entry. Headroom for CAS-race losers and
+     * 4-ary trie: sizeof(HashNode) = 56 B + 8 B key = exactly 64 B per
+     * entry (lost CAS races reuse or roll back their node). Headroom for
      * alignment slack on top of that. Round up to 4 MiB minimum. */
     uint64_t per_arena = (uint64_t)per_thread * 96u;
     if (per_arena < 4u * 1024u * 1024u) per_arena = 4u * 1024u * 1024u;
@@ -635,7 +640,7 @@ static void bench_hash_trie_mt_run(uint32_t _target)
         /* Try huge pages -- silently degrades to normal pages on systems
          * without the privilege / kernel support. The TLB win on random
          * Get is the reason this benchmark requests them. */
-        rgArenaCreateEx(&arenas[i], per_arena, RGM_ARENA_FLAG_HUGE_PAGES);
+        TEST_ASSERT_EQUAL_INT(0, rgArenaCreateEx(&arenas[i], per_arena, RGM_ARENA_FLAG_HUGE_PAGES));
         ctxs[i].trie     = &trie;
         ctxs[i].arena    = &arenas[i];
         ctxs[i].first    = i * per_thread;

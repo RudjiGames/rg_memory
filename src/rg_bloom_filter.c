@@ -28,7 +28,7 @@
  *
  * Block-internal double hashing: bit positions are
  *   pos_i = (start + i * delta) & 0x1FF       (mod 512 within the block)
- * where `start` = low 9 bits of h2 and `delta` = high 9 bits of h2
+ * where `start` = bits 0-8 of h2 and `delta` = bits 32-40 of h2
  * OR'd with 1 (forcing odd so the step is coprime with 512 -- gives
  * a full permutation of bit positions for any k <= 512).
  *
@@ -198,9 +198,14 @@ int32_t rgBloomFilterCreateFromMemory(void* _buffer, uint64_t _bufferSize,
         return RGM_BLOOM_ERR_TOO_SMALL;
     }
     /* Each block is a cache line; the caller's buffer needs cache-line
-     * alignment so block N inherits the alignment for every N. */
-    RGM_ASSERT(((uintptr_t)_buffer & (uintptr_t)(RGM_CACHE_LINE - 1u)) == 0
-               && "rgBloomFilterCreateFromMemory: buffer must be cache-line aligned");
+     * alignment so block N inherits the alignment for every N. Checked in
+     * release too: a misaligned array makes the per-word atomic OR / load
+     * split-locked (or torn: the x86 movq load is only atomic when aligned)
+     * and breaks the one-line-per-op guarantee. Not a hot path. */
+    if (((uintptr_t)_buffer & (uintptr_t)(RGM_CACHE_LINE - 1u)) != 0)
+    {
+        return RGM_BLOOM_ERR_INVALID;
+    }
     rgm_bloom_install(_bf, (uint64_t*)_buffer, blocks, _hashCount);
     return RGM_BLOOM_OK;
 }
@@ -243,6 +248,40 @@ static RGM_FORCEINLINE void rgm_bloom_add_h(BloomFilter* _bf, uint64_t _h1, uint
 
     uint32_t k = _bf->m_hashCount;
     uint32_t i;
+
+    /* Without atomic RMWs there is nothing to amortize for small k: update
+     * the selected words directly instead of zeroing a temporary cache line,
+     * accumulating masks, then reading/writing all eight destination words.
+     * Keep the mask path for larger k to limit repeated writes to a word. */
+    if (!_atomic && k <= RGM_BLOOM_BLOCK_WORDS)
+    {
+        RGM_PREFETCH_READ(block);
+        for (i = 0; i < k; ++i)
+        {
+            block[pos >> 6] |= 1ull << (pos & 63u);
+            pos = (pos + delta) & (uint32_t)RGM_BLOOM_BLOCK_BIT_MASK;
+        }
+        return;
+    }
+
+    if (k == RGM_BLOOM_BLOCK_BITS)
+    {
+        /* An odd stride visits every bit exactly once in 512 steps. No
+         * temporary masks are needed, but concurrent writes still use the
+         * same acquire-load / release-OR protocol as the general path. */
+        for (i = 0; i < RGM_BLOOM_BLOCK_WORDS; ++i)
+        {
+            if (!_atomic)
+            {
+                block[i] = UINT64_MAX;
+            }
+            else if ((uint64_t)rgm_atomic_load_i64((const rgm_atomic_i64*)&block[i]) != UINT64_MAX)
+            {
+                rgm_atomic_or_i64((rgm_atomic_i64*)&block[i], (int64_t)-1);
+            }
+        }
+        return;
+    }
 
     /* All k bits land in this one 512-bit block (8 words / one cache line).
      * Fold them into a per-word mask first, then issue at most 8 locked ORs
@@ -427,11 +466,15 @@ static RGM_FORCEINLINE uint32_t rgm_bloom_popcount64(uint64_t _v)
 {
 #if defined(__GNUC__) || defined(__clang__)
     return (uint32_t)__builtin_popcountll(_v);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+#elif defined(_MSC_VER) && (defined(_M_ARM64) || (defined(_M_X64) && defined(__AVX__)))
+    /* MSVC emits a raw POPCNT for __popcnt64 with no CPU check; it is only
+     * guaranteed present on ARM64 and on x64 builds already targeting AVX
+     * (/arch:AVX*). A baseline x64 build must not #UD on a pre-POPCNT CPU. */
     return (uint32_t)__popcnt64(_v);
 #else
     /* MSVC x86 has no 64-bit popcount intrinsic (__popcnt64 is x64/ARM64
-     * only), so fall through to the portable SWAR implementation below. */
+     * only), and baseline MSVC x64 cannot assume POPCNT (see above), so
+     * fall through to the portable SWAR implementation below. */
     /* SWAR popcount. ~10 instructions vs single popcntq, but portable. */
     _v -= (_v >> 1) & 0x5555555555555555ull;
     _v  = (_v & 0x3333333333333333ull) + ((_v >> 2) & 0x3333333333333333ull);
@@ -451,10 +494,10 @@ uint64_t rgBloomFilterPopCount(BloomFilter* _bf)
     uint32_t i;
     for (i = 0; i < wordCount; ++i)
     {
-        /* Plain load is sufficient for a stats query; tearing across
-         * concurrent Adds gives an approximate count, which is the
-         * point of PopCount anyway. */
-        set += rgm_bloom_popcount64(_bf->m_bits[i]);
+        /* Each word must be read atomically to avoid racing concurrent Adds.
+         * The whole-filter count is still an approximate snapshot. */
+        set += rgm_bloom_popcount64((uint64_t)rgm_atomic_load_i64(
+            (const rgm_atomic_i64*)&_bf->m_bits[i]));
     }
     return set;
 }

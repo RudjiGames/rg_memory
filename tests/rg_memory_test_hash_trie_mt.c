@@ -17,11 +17,9 @@
  * stored -- the only way that can happen is if the trie's release-CAS
  * publish or atomic_store on the value slot is broken.
  *
- * Multi-writer is intentionally NOT exercised here: rgArenaAlloc is
- * single-threaded by convention in this library, so the documented safe
- * concurrent usage is single-writer / many-reader. Genuine multi-writer
- * would need either a per-thread arena (Wellons' original model) or
- * external locking around Put.
+ * Multi-writer is exercised with one arena per writer thread (Wellons'
+ * model: rgArenaAlloc is single-threaded by convention), including a
+ * same-key race that checks a lost CAS never strands the loser's node.
  */
 
 #include <rg_memory_test_pch.h>
@@ -363,8 +361,8 @@ void rgMemoryTest_hashTrieConcurrentMultiWriter(void)
     {
         wctx[w].trie = &trie;
         wctx[w].id   = w;
-        /* Generous per-writer arena: live nodes plus any nodes lost to CAS
-         * races (the loser's speculative node stays in its arena). */
+        /* Generous per-writer arena (a lost CAS race reuses or rolls back
+         * the loser's node, so only live nodes consume it). */
         TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&wctx[w].arena, 16 * 1024 * 1024));
     }
 
@@ -403,6 +401,119 @@ void rgMemoryTest_hashTrieConcurrentMultiWriter(void)
 }
 
 /* -------------------------------------------------------------------------
+ * Lost-CAS accounting: every writer inserts the SAME key set (each in a
+ * different odd-stride order, so races hit both "winner holds my key" and
+ * "winner holds another key"). A lost race must not strand the loser's
+ * node: it is reused for the next empty slot or rolled back. So the nodes
+ * across all arenas must equal the distinct key count exactly. Each node is
+ * one 64-byte cache-line slot (HashTrie u64: 56 + 8 B; HashIndex: 56 B),
+ * so ceil(used / 64) per arena counts its nodes.
+ * ------------------------------------------------------------------------- */
+
+#define RGM_RACE_WRITERS 4
+#define RGM_RACE_KEYS    (1u << 15)   /* power of two: odd strides permute it. */
+
+typedef struct race_ctx
+{
+    HashTrie*        trie;
+    HashIndex*       index;
+    Arena            arena;
+    uint32_t         stride;
+    volatile int32_t* go;
+} race_ctx;
+
+static void rgm_race_writer(void* _arg)
+{
+    race_ctx* c = (race_ctx*)_arg;
+    while (!rgm_test_atomic_load_i32(c->go)) {}
+    for (uint32_t i = 0; i < RGM_RACE_KEYS; ++i)
+    {
+        uint64_t k = (uint64_t)((i * c->stride) & (RGM_RACE_KEYS - 1u)) * 0x9E3779B97F4A7C15ull + 1u;
+        if (c->trie)
+        {
+            rgHashTriePutU64(c->trie, &c->arena, k, k ^ 0x5555u);
+        }
+        else
+        {
+            rgHashIndexPutH(c->index, &c->arena, k, ~k, k ^ 0x5555u);
+        }
+    }
+}
+
+static void rgm_race_run(HashTrie* _trie, HashIndex* _index)
+{
+    race_ctx        ctx[RGM_RACE_WRITERS];
+    rgm_test_tramp  tramps[RGM_RACE_WRITERS];
+    rgm_test_thread threads[RGM_RACE_WRITERS];
+    volatile int32_t go = 0;
+
+    for (int w = 0; w < RGM_RACE_WRITERS; ++w)
+    {
+        ctx[w].trie   = _trie;
+        ctx[w].index  = _index;
+        ctx[w].stride = 2u * (uint32_t)w + 1u;
+        ctx[w].go     = &go;
+        TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&ctx[w].arena, 8 * 1024 * 1024));
+    }
+    for (int w = 0; w < RGM_RACE_WRITERS; ++w)
+    {
+        threads[w] = rgm_test_thread_spawn(&tramps[w], rgm_race_writer, &ctx[w]);
+    }
+    rgm_test_atomic_store_i32(&go, 1);
+    for (int w = 0; w < RGM_RACE_WRITERS; ++w)
+    {
+        rgm_test_thread_join(threads[w]);
+    }
+
+    uint64_t nodes = 0;
+    for (int w = 0; w < RGM_RACE_WRITERS; ++w)
+    {
+        nodes += (rgArenaUsed(&ctx[w].arena) + 63u) / 64u;
+    }
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)RGM_RACE_KEYS, nodes);
+
+    for (uint32_t i = 0; i < RGM_RACE_KEYS; ++i)
+    {
+        uint64_t k = (uint64_t)i * 0x9E3779B97F4A7C15ull + 1u;
+        uint64_t v = 0;
+        if (_trie)
+        {
+            TEST_ASSERT_EQUAL_INT(0, rgHashTrieGetU64(_trie, k, &v));
+        }
+        else
+        {
+            TEST_ASSERT_EQUAL_INT(0, rgHashIndexGetH(_index, k, ~k, &v));
+        }
+        TEST_ASSERT_EQUAL_UINT64(k ^ 0x5555u, v);
+    }
+
+    for (int w = 0; w < RGM_RACE_WRITERS; ++w)
+    {
+        rgArenaDestroy(&ctx[w].arena);
+    }
+}
+
+void rgMemoryTest_hashTrieLostCasDoesNotStrandNodes(void)
+{
+    static HashTrie trie;
+    for (int rep = 0; rep < 4; ++rep)
+    {
+        rgHashTrieInit(&trie);
+        rgm_race_run(&trie, 0);
+    }
+}
+
+void rgMemoryTest_hashIndexLostCasDoesNotStrandNodes(void)
+{
+    static HashIndex index;
+    for (int rep = 0; rep < 4; ++rep)
+    {
+        rgHashIndexInit(&index);
+        rgm_race_run(0, &index);
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Entry point invoked from rg_memory_test.c
  * ------------------------------------------------------------------------- */
 
@@ -410,4 +521,6 @@ void rgMemoryTest_HashTrieMT(void)
 {
     RUN_TEST(rgMemoryTest_hashTrieConcurrentSingleWriterManyReaders);
     RUN_TEST(rgMemoryTest_hashTrieConcurrentMultiWriter);
+    RUN_TEST(rgMemoryTest_hashTrieLostCasDoesNotStrandNodes);
+    RUN_TEST(rgMemoryTest_hashIndexLostCasDoesNotStrandNodes);
 }

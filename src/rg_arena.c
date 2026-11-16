@@ -38,6 +38,7 @@
 
 #include "../include/rg_memory/rg_memory.h"
 #include "rg_memory_platform.h"
+#include <stdlib.h> /* block-chain metadata; atexit for the Windows temp-arena sweep */
 
 /* -------------------------------------------------------------------------
  * Small inline helpers (no CRT calls).
@@ -47,6 +48,12 @@
 static uint64_t rgm_align_up(uint64_t _value, uint64_t _align)
 {
     return (_value + (_align - 1)) & ~(_align - 1);
+}
+
+/* 1 when rgm_align_up(_value, _align) would wrap past UINT64_MAX (it would silently return 0). */
+static int rgm_align_up_wraps(uint64_t _value, uint64_t _align)
+{
+    return _value > UINT64_MAX - (_align - 1);
 }
 
 /* Returns the smallest non-negative padding such that (_addr + padding) % _align == 0.
@@ -98,6 +105,7 @@ typedef struct rgm_vm_result
     uint64_t reserved;
     uint64_t committed;
     uint64_t file;      /* Windows writable file mappings: kept file HANDLE; 0 otherwise. */
+    uint32_t large;     /* Windows: eager-commit MEM_LARGE_PAGES reservation (never partially decommitted). */
 } rgm_vm_result;
 
 /* Reserve _bytes of virtual address space without committing any pages.
@@ -164,6 +172,7 @@ static rgm_vm_result rgm_vm_reserve(uint64_t _bytes, uint32_t _flags)
     r.reserved  = 0;
     r.committed = 0;
     r.file      = 0;
+    r.large     = 0;
 
 #if SIZE_MAX < UINT64_MAX
     /* 32-bit target: the OS calls below take size_t/SIZE_T, so a >4GB request would silently truncate at the
@@ -184,7 +193,10 @@ static rgm_vm_result rgm_vm_reserve(uint64_t _bytes, uint32_t _flags)
     {
         rgm_enable_lock_memory_privilege();
         SIZE_T lp = GetLargePageMinimum();
-        if (lp != 0)
+        /* Skip when the large-page round-up wraps or (32-bit) outgrows SIZE_T: the (SIZE_T) cast below would
+         * hand VirtualAlloc a truncated size while r.reserved recorded the full one. */
+        if (lp != 0 && !rgm_align_up_wraps(_bytes, (uint64_t)lp)
+         && rgm_align_up(_bytes, (uint64_t)lp) <= (uint64_t)SIZE_MAX)
         {
             uint64_t hugeBytes = rgm_align_up(_bytes, (uint64_t)lp);
             void*    p = VirtualAlloc(0, (SIZE_T)hugeBytes,
@@ -195,6 +207,7 @@ static rgm_vm_result rgm_vm_reserve(uint64_t _bytes, uint32_t _flags)
                 r.base      = p;
                 r.reserved  = hugeBytes;
                 r.committed = hugeBytes;
+                r.large     = 1;
                 return r;
             }
             /* Fall through to normal lazy reserve. */
@@ -202,7 +215,10 @@ static rgm_vm_result rgm_vm_reserve(uint64_t _bytes, uint32_t _flags)
     }
 
     {
-        void* p = VirtualAlloc(0, (SIZE_T)_bytes, MEM_RESERVE, PAGE_NOACCESS);
+        void* p = VirtualAlloc(0, (SIZE_T)_bytes,
+                              MEM_RESERVE | ((_flags & RGM_ARENA_FLAG_TOP_DOWN) ? MEM_TOP_DOWN : 0), PAGE_NOACCESS);
+        if (!p && (_flags & RGM_ARENA_FLAG_TOP_DOWN))
+            p = VirtualAlloc(0, (SIZE_T)_bytes, MEM_RESERVE, PAGE_NOACCESS);
         if (p != 0)
         {
             r.base     = p;
@@ -251,6 +267,63 @@ static int rgm_vm_commit(void* _base, uint64_t _bytes)
  * (and disables decommit, which is meaningless for a file view). */
 #define RGM_ARENA_BACKING_ANON 0u
 #define RGM_ARENA_BACKING_FILE 1u
+/* Windows eager-commit MEM_LARGE_PAGES reservation: anonymous teardown, but never partially decommitted. A
+ * successful MEM_DECOMMIT there could not be re-committed by rgm_vm_commit (normal pages into a large-page
+ * range), which would turn the next growth into a spurious out-of-memory. */
+#define RGM_ARENA_BACKING_ANON_LARGE 2u
+#define RGM_ARENA_BACKING_GROWABLE 3u
+
+/* The public Arena retains its ABI and its allocation fast path: its hot fields
+ * mirror the ACTIVE block. Frozen blocks own ordinary anonymous Arenas. Only a
+ * slow allocation, rewind, query or teardown touches this chain. m_prefix counts
+ * bytes used before this block, not reserved tails, so Save/Restore/Pop stay useful
+ * without making callers encode a block number in their save points. */
+typedef struct rgm_arena_block
+{
+    uint8_t* base;
+    uint64_t reserved, committed, pos;
+    struct rgm_arena_block* next;
+    uint64_t prefix;
+} rgm_arena_block;
+
+typedef struct rgm_arena_chain
+{
+    rgm_arena_block* first;
+    rgm_arena_block* active;
+    rgm_arena_block* last;
+    uint64_t reserved;
+    uint64_t initial;
+    uint64_t growth;
+    uint32_t flags;
+} rgm_arena_chain;
+
+static rgm_arena_chain* rgm_arena_chain_of(const Arena* _a)
+{
+    return (rgm_arena_chain*)(uintptr_t)_a->m_file;
+}
+
+static void rgm_arena_chain_store(const Arena* _a, rgm_arena_chain* _c)
+{
+    _c->active->pos = _a->m_pos;
+    _c->active->committed = _a->m_committed;
+}
+
+static void rgm_arena_chain_select(Arena* _a, rgm_arena_chain* _c, rgm_arena_block* _b)
+{
+    _c->active = _b;
+    _a->m_base = _b->base;
+    _a->m_reserved = _b->reserved;
+    _a->m_committed = _b->committed;
+    _a->m_pos = _b->pos;
+}
+
+static Arena rgm_arena_block_view(const rgm_arena_block* _b)
+{
+    Arena a = {0};
+    a.m_base = _b->base; a.m_reserved = _b->reserved;
+    a.m_committed = _b->committed; a.m_pos = _b->pos;
+    return a;
+}
 
 /* Release the reservation/mapping at _base. Anonymous arenas hand the VM
  * range back to the OS; file-backed arenas unmap the view (the underlying
@@ -280,6 +353,235 @@ static void rgm_vm_release(void* _base, uint64_t _bytes, uint32_t _backing, uint
 #endif
 }
 
+#if RGM_PLATFORM_WINDOWS
+/* File paths reach the file-backed arenas in either narrow encoding a host carries on Windows: ANSI (the active code
+ * page - CLI argv, getenv, rg_utrace's callers) or UTF-8 (GUI paths, and a scratch dir outside the ANSI code page).
+ * CreateFileA reads every path in the ANSI code page, so a UTF-8 path with non-ASCII characters never opened. Decided
+ * per string, the same rule as Omni's loader/pathutf8.h: non-ASCII AND well-formed UTF-8 is UTF-8; anything else is
+ * decoded exactly as CreateFileA would (the file-API code page), so an ASCII or ANSI path opens what it always did. */
+static int rgm_path_is_utf8(const char* _s)
+{
+    const unsigned char* p = (const unsigned char*)_s;
+    int high = 0;
+    while (*p)
+    {
+        const unsigned char c = *p;
+        uint32_t n, k;
+        if (c < 0x80) { ++p; continue; }
+        high = 1;
+        if      ((c >= 0xC2) && (c <= 0xDF)) n = 1;
+        else if ((c >= 0xE0) && (c <= 0xEF)) n = 2;
+        else if ((c >= 0xF0) && (c <= 0xF4)) n = 3;
+        else return 0;                                /* stray continuation byte, C0/C1 overlong lead, or F5..FF */
+        for (k = 1; k <= n; ++k)
+        {
+            if ((p[k] & 0xC0) != 0x80) return 0;      /* also stops at the NUL */
+        }
+        if ((c == 0xE0) && (p[1] < 0xA0)) return 0;   /* overlong 3-byte */
+        if ((c == 0xED) && (p[1] > 0x9F)) return 0;   /* UTF-16 surrogate range */
+        if ((c == 0xF0) && (p[1] < 0x90)) return 0;   /* overlong 4-byte */
+        if ((c == 0xF4) && (p[1] > 0x8F)) return 0;   /* > U+10FFFF */
+        p += n + 1;
+    }
+    return high;
+}
+
+/* UTF-16 form of _path (rule above) into _out; 0 when it does not fit (the caller then keeps the narrow A call). */
+static int rgm_path_to_wide(const char* _path, wchar_t* _out, int _cap)
+{
+    const UINT cp = rgm_path_is_utf8(_path) ? CP_UTF8 : (AreFileApisANSI() ? CP_ACP : CP_OEMCP);
+    return MultiByteToWideChar(cp, 0, _path, -1, _out, _cap) > 0;
+}
+
+static void rgm_delete_file(const char* _path, const wchar_t* _wpath)
+{
+    if (_wpath) DeleteFileW(_wpath);
+    else        DeleteFileA(_path);
+}
+
+/* Registry of TEMP arena files (Windows only): base -> path, so rgArenaDestroy can unlink the file after the unmap.
+ * Replaces FILE_FLAG_DELETE_ON_CLOSE, which corrupts writable mapped temps under memory pressure (see the note inside
+ * rgm_vm_map_file). An unlink that fails in rgArenaDestroy (another process - AV, indexer - briefly holds the file)
+ * keeps its entry with m_base = 0, and an atexit sweep retries those on a normal exit. The sweep can NOT remove the
+ * file of an arena that is still live at exit: its writable view and file handle (opened without FILE_SHARE_DELETE)
+ * make DeleteFile fail - such a file leaks like on a hard kill. Tiny linked list behind a one-time-init critical
+ * section: temp arenas number in the dozens, create/destroy is not hot. The path bytes follow the entry: UTF-16 when
+ * m_wide, else the narrow path as given (too long to convert). */
+typedef struct rgm_temp_ent
+{
+    struct rgm_temp_ent* m_next;
+    void*                m_base;   /* live view base; 0 = arena destroyed, unlink pending a retry at exit */
+    uint64_t             m_wide;
+} rgm_temp_ent;
+/* Head read without the lock by the rgm_temp_take fast path (the critical section may not even be initialised),
+ * so it is accessed atomically; every write happens under g_rgm_temp_cs. */
+static rgm_atomic_ptr    g_rgm_temp_head = 0;
+static CRITICAL_SECTION  g_rgm_temp_cs;
+static INIT_ONCE         g_rgm_temp_once = INIT_ONCE_STATIC_INIT;
+static int rgm_temp_delete(const rgm_temp_ent* _e)
+{
+    return (_e->m_wide ? DeleteFileW((const wchar_t*)(_e + 1)) : DeleteFileA((const char*)(_e + 1))) != 0;
+}
+/* Not static: also the unit tests' hook to run the exit sweep in-process (declared there, not in the public header). */
+void rgm_arena_temp_sweep(void);
+void rgm_arena_temp_sweep(void)
+{
+    /* No lock: atexit runs after main; a worker still creating arenas at that point is already broken. */
+    rgm_temp_ent* e = (rgm_temp_ent*)rgm_atomic_load_ptr(&g_rgm_temp_head);
+    for (; e; e = e->m_next)
+    {
+        (void)rgm_temp_delete(e);   /* best-effort; fails harmlessly while the view is still mapped */
+    }
+}
+static BOOL CALLBACK rgm_temp_init(PINIT_ONCE _o, PVOID _p, PVOID* _c)
+{
+    (void)_o; (void)_p; (void)_c;
+    InitializeCriticalSection(&g_rgm_temp_cs);
+    atexit(rgm_arena_temp_sweep);
+    return TRUE;
+}
+/* Absolute form of _wpath in a HeapAlloc'd buffer (0 on failure). The registry keys on the absolute path: a relative
+ * temp path deleted later - after the process changed its current directory, or in the atexit sweep - would
+ * otherwise name a different file, and rgm_temp_forget_path must match a path spelled differently. */
+static wchar_t* rgm_full_path_alloc(const wchar_t* _wpath)
+{
+    const DWORD n = GetFullPathNameW(_wpath, 0, 0, 0);
+    wchar_t*    out;
+    if (n == 0)
+    {
+        return 0;
+    }
+    out = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (size_t)n * sizeof(wchar_t));
+    if (out && (GetFullPathNameW(_wpath, n, out, 0) - 1u) >= n - 1u)
+    {
+        HeapFree(GetProcessHeap(), 0, out);   /* 0 (failure) or a grown requirement (cwd changed in between) */
+        out = 0;
+    }
+    return out;
+}
+static void rgm_temp_register(void* _base, const char* _path, const wchar_t* _wpath)
+{
+    rgm_temp_ent*  e;
+    wchar_t*       full  = _wpath ? rgm_full_path_alloc(_wpath) : 0;
+    const wchar_t* wsrc  = full ? full : _wpath;
+    const uint8_t* src   = wsrc ? (const uint8_t*)wsrc : (const uint8_t*)_path;
+    const size_t   bytes = wsrc ? ((size_t)lstrlenW(wsrc) + 1u) * sizeof(wchar_t) : (size_t)lstrlenA(_path) + 1u;
+    uint8_t*       dst;
+    size_t         i;
+    InitOnceExecuteOnce(&g_rgm_temp_once, rgm_temp_init, 0, 0);
+    e = (rgm_temp_ent*)HeapAlloc(GetProcessHeap(), 0, sizeof(rgm_temp_ent) + bytes);
+    if (!e)
+    {
+        if (full) HeapFree(GetProcessHeap(), 0, full);
+        return;   /* worst case: this file is never unlinked (a leak, never corruption) */
+    }
+    e->m_base = _base;
+    e->m_wide = wsrc ? 1u : 0u;
+    dst = (uint8_t*)(e + 1);
+    for (i = 0; i < bytes; ++i)
+    {
+        dst[i] = src[i];
+    }
+    if (full) HeapFree(GetProcessHeap(), 0, full);
+    EnterCriticalSection(&g_rgm_temp_cs);
+    e->m_next = (rgm_temp_ent*)g_rgm_temp_head;
+    rgm_atomic_store_ptr(&g_rgm_temp_head, e);
+    LeaveCriticalSection(&g_rgm_temp_cs);
+}
+/* Detach the registry entry of the temp view at _base. Must run BEFORE the view is unmapped: once it is, another
+ * thread can map a new temp at the same address and register it, and a by-base lookup after the unmap could take
+ * THAT entry - unlinking the wrong file (refused while mapped) and leaking both. */
+static rgm_temp_ent* rgm_temp_take(void* _base)
+{
+    rgm_temp_ent*  prev = 0;
+    rgm_temp_ent*  e;
+    if (rgm_atomic_load_ptr(&g_rgm_temp_head) == 0)
+    {
+        return 0;   /* fast path: no temp arena registered (the once-init may not have run) */
+    }
+    EnterCriticalSection(&g_rgm_temp_cs);
+    for (e = (rgm_temp_ent*)g_rgm_temp_head; e != 0; prev = e, e = e->m_next)
+    {
+        if (e->m_base == _base)
+        {
+            if (prev) prev->m_next = e->m_next;
+            else      rgm_atomic_store_ptr(&g_rgm_temp_head, e->m_next);
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_rgm_temp_cs);
+    return e;
+}
+/* After the unmap + handle close: unlink the detached temp's file. A refused unlink re-queues the entry (m_base = 0,
+ * never matched by rgm_temp_take again) for the atexit retry instead of dropping the path. */
+static void rgm_temp_finish(rgm_temp_ent* _e)
+{
+    if (rgm_temp_delete(_e) || GetLastError() == ERROR_FILE_NOT_FOUND)
+    {
+        HeapFree(GetProcessHeap(), 0, _e);
+        return;
+    }
+    _e->m_base = 0;
+    EnterCriticalSection(&g_rgm_temp_cs);
+    _e->m_next = (rgm_temp_ent*)g_rgm_temp_head;
+    rgm_atomic_store_ptr(&g_rgm_temp_head, _e);
+    LeaveCriticalSection(&g_rgm_temp_cs);
+}
+/* A persistent arena (rgArenaCreateShared / rgArenaOpenShared) now owns _path: drop any refused-unlink entry
+ * (m_base == 0) queued for the same file, or the atexit retry would delete the persistent file. Live temp entries
+ * are left alone (their path cannot be opened here anyway: the create is exclusive and the handle holds it). */
+static void rgm_temp_forget_path(const char* _path, const wchar_t* _wpath)
+{
+    wchar_t*      full = 0;
+    rgm_temp_ent* prev = 0;
+    rgm_temp_ent* e;
+    rgm_temp_ent* next;
+    rgm_temp_ent* drop = 0;
+    if (rgm_atomic_load_ptr(&g_rgm_temp_head) == 0)
+    {
+        return;
+    }
+    full = _wpath ? rgm_full_path_alloc(_wpath) : 0;
+    EnterCriticalSection(&g_rgm_temp_cs);
+    for (e = (rgm_temp_ent*)g_rgm_temp_head; e != 0; e = next)
+    {
+        int match = 0;
+        next = e->m_next;
+        if (e->m_base == 0)
+        {
+            if (e->m_wide)
+            {
+                const wchar_t* w = full ? full : _wpath;
+                match = w != 0 && CompareStringOrdinal((const wchar_t*)(e + 1), -1, w, -1, TRUE) == CSTR_EQUAL;
+            }
+            else
+            {
+                match = _wpath == 0 && lstrcmpiA((const char*)(e + 1), _path) == 0;
+            }
+        }
+        if (match)
+        {
+            if (prev) prev->m_next = next;
+            else      rgm_atomic_store_ptr(&g_rgm_temp_head, next);
+            e->m_next = drop;
+            drop      = e;
+        }
+        else
+        {
+            prev = e;
+        }
+    }
+    LeaveCriticalSection(&g_rgm_temp_cs);
+    while (drop)
+    {
+        next = drop->m_next;
+        HeapFree(GetProcessHeap(), 0, drop);
+        drop = next;
+    }
+    if (full) HeapFree(GetProcessHeap(), 0, full);
+}
+#endif
+
 /* Map a file as a shared, eagerly-backed arena region. Unlike the anonymous
  * reserve/commit path, the whole file is mapped and resident-on-demand from
  * disk, so m_committed == m_reserved == file size and no later commit step
@@ -291,11 +593,11 @@ static void rgm_vm_release(void* _base, uint64_t _bytes, uint32_t _backing, uint
  * existing file at its current size (_bytes ignored).
  *
  * _deleteOnClose != 0 (create path only) makes the file a self-cleaning
- * temporary: Windows opens it FILE_FLAG_DELETE_ON_CLOSE (the live view holds it
- * until unmap / process death, then the OS deletes it); POSIX unlink()s the
- * path right after open so the inode is reclaimed when the mapping is released.
- * On Windows, if the create fails WITH the flag (some network filesystems
- * reject it) we retry without it and the file behaves as an ordinary one.
+ * temporary: POSIX unlink()s the path right after open so the inode is
+ * reclaimed when the mapping is released. Windows must NOT use
+ * FILE_FLAG_DELETE_ON_CLOSE for a writable mapping (see the note in the body);
+ * the file is a plain sparse file there, unlinked by rgArenaDestroy after the
+ * unmap (rgm_temp_register) and by a best-effort atexit sweep.
  *
  * Returns .base == 0 on any failure (open, size query, truncate, or map). */
 static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
@@ -307,6 +609,17 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
     r.reserved  = 0;
     r.committed = 0;
     r.file      = 0;
+    r.large     = 0;
+
+#if SIZE_MAX < UINT64_MAX
+    /* 32-bit target: the view length is a SIZE_T / size_t, so a >4GB create can never map. Reject it BEFORE the
+     * open: CREATE_ALWAYS / O_TRUNC would otherwise truncate (and the failure path then delete) a pre-existing
+     * file at _path for a call that was bound to fail. The open-existing size is checked after the size query. */
+    if (!_openExisting && _bytes > (uint64_t)SIZE_MAX)
+    {
+        return r;
+    }
+#endif
 
 #if RGM_PLATFORM_WINDOWS
     {
@@ -322,15 +635,33 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
                       : (_deleteOnClose ? CREATE_NEW : CREATE_ALWAYS);
         DWORD  attr   = FILE_ATTRIBUTE_NORMAL;
         HANDLE f;
-        if (_deleteOnClose && !_openExisting)
+        /* TEMP FILES ARE *NOT* OPENED FILE_FLAG_DELETE_ON_CLOSE (2026-08-30; the flag came back with a library sync on
+         * 2026-09-24 and was removed again on 2026-10-01 - keep it out). Windows DISCARDS dirty pages of such a file's
+         * mapped sections under memory pressure instead of writing them back - the file is going away, so the mapped
+         * page writer skips it - and the page then faults back in as ZEROES (sparse) or stale file bytes. Measured on
+         * this exact path (12 arenas x 3.5GB, 70GB of anonymous pressure, Win11 26200):
+         * DELETE_ON_CLOSE alone    -> 7,291,845 corrupt pages of 10.7M written;
+         * DELETE_ON_CLOSE + SPARSE ->   674,267 corrupt pages;
+         * SPARSE only / plain      ->         0.
+         * That silently corrupted every mmap-backed op/chain column on captures big enough to feel pressure (the
+         * 0x0000FFFFFFFF0000 chainPrev crash: a 6-byte OpIndex48 straddling a dropped page). Deletion is handled by
+         * rgm_temp_register below: unlink on rgArenaDestroy + an atexit sweep. A hard kill can leak the temp file -
+         * callers with stronger needs keep their own registry (Omni's opStoreTempRegister) or sweep their scratch
+         * dir; a leaked file is recoverable, a silently zeroed page is not. */
+        /* UTF-8 or ANSI path (rgm_path_to_wide); a path too long for the stack buffer keeps the narrow call. */
+        wchar_t        wbuf[2048];
+        const wchar_t* wpath = rgm_path_to_wide(_path, wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0]))) ? wbuf : 0;
+        f = wpath ? CreateFileW(wpath, access, share, 0, disp, attr, 0)
+                  : CreateFileA(_path, access, share, 0, disp, attr, 0);
+        if (f == INVALID_HANDLE_VALUE && _deleteOnClose && !_openExisting && GetLastError() == ERROR_FILE_EXISTS)
         {
-            attr  |= FILE_FLAG_DELETE_ON_CLOSE;
-            share |= FILE_SHARE_DELETE;	/* allow the delete disposition while mapped */
+            /* A temp of this name leaked by a hard kill (nothing unlinks it then). The delete fails while any
+             * process still maps or holds the file, so a live file is never adopted or truncated - only a dead
+             * leftover makes way for the exclusive create. */
+            rgm_delete_file(_path, wpath);
+            f = wpath ? CreateFileW(wpath, access, share, 0, disp, attr, 0)
+                      : CreateFileA(_path, access, share, 0, disp, attr, 0);
         }
-        /* No fallback when DELETE_ON_CLOSE is rejected: a plain file would
-         * outlive the process and the Arena has no way to tell the caller to
-         * remove it, so fail instead (see rgArenaCreateSharedTemp). */
-        f = CreateFileA(_path, access, share, 0, disp, attr, 0);
         if (f == INVALID_HANDLE_VALUE)
         {
             return r;
@@ -362,14 +693,11 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
 
 #if SIZE_MAX < UINT64_MAX
         /* 32-bit target: MapViewOfFile takes a SIZE_T view size - a >4GB file would map a truncated view while
-         * m_reserved/m_committed recorded the full size, and offset walks past the view would fault. Reject. */
+         * m_reserved/m_committed recorded the full size, and offset walks past the view would fault. Reject
+         * (only an existing file can get here: the create size was checked before the open). */
         if (size > (uint64_t)SIZE_MAX)
         {
             CloseHandle(f);
-            if (!_openExisting && !(attr & FILE_FLAG_DELETE_ON_CLOSE))
-            {
-                DeleteFileA(_path);
-            }
             return r;
         }
 #endif
@@ -389,7 +717,7 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
                  * self-cleans when active; open-existing never created anything). */
                 if (!_openExisting && !(attr & FILE_FLAG_DELETE_ON_CLOSE))
                 {
-                    DeleteFileA(_path);
+                    rgm_delete_file(_path, wpath);
                 }
                 return r;
             }
@@ -410,7 +738,7 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
                 {
                     if (!_openExisting && !(attr & FILE_FLAG_DELETE_ON_CLOSE))
                     {
-                        DeleteFileA(_path);
+                        rgm_delete_file(_path, wpath);
                     }
                     return r;
                 }
@@ -418,6 +746,14 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
                 r.reserved  = size;
                 r.committed = size;
                 r.file      = (f != INVALID_HANDLE_VALUE) ? (uint64_t)(uintptr_t)f : 0;
+                if (_deleteOnClose && !_openExisting)
+                {
+                    rgm_temp_register(base, _path, wpath);   /* unlink on rgArenaDestroy / atexit (replaces DELETE_ON_CLOSE) */
+                }
+                else
+                {
+                    rgm_temp_forget_path(_path, wpath);      /* a persistent arena owns the path now */
+                }
             }
         }
     }
@@ -478,14 +814,11 @@ static rgm_vm_result rgm_vm_map_file(const char* _path, uint64_t _bytes,
 
 #if SIZE_MAX < UINT64_MAX
         /* 32-bit target: mmap takes a size_t length - a >4GB file would map a truncated view while
-         * m_reserved/m_committed recorded the full size. Reject. */
+         * m_reserved/m_committed recorded the full size. Reject (open-existing only: the create size was
+         * checked before the open). */
         if (size > (uint64_t)SIZE_MAX)
         {
             close(fd);
-            if (!_openExisting && !_deleteOnClose)
-            {
-                unlink(_path);
-            }
             return r;
         }
 #endif
@@ -576,7 +909,21 @@ static int rgm_arena_ensure_committed(Arena* _a, uint64_t _required_pos)
     uint64_t extra = target - _a->m_committed;
     if (!rgm_vm_commit(_a->m_base + _a->m_committed, extra))
     {
-        return 0;
+        /* The geometric step is an amortisation, not a requirement. Near the commit limit (system commit charge,
+         * a job / container memory cap) the step can be refused while the pages this allocation actually needs
+         * would still fit: failing here turned up to RGM_COMMIT_MAX_STEP of available memory into a spurious
+         * out-of-memory (MEASURED: a 160 MB budget stopped at 128 MB and refused even a 4 KiB allocation).
+         * Retry with exactly the pages required; only that failing is a real exhaustion. */
+        uint64_t exact = rgm_align_up(_required_pos, rgm_page_size());
+        if (exact > _a->m_reserved)
+        {
+            exact = _a->m_reserved;
+        }
+        if (exact >= target || !rgm_vm_commit(_a->m_base + _a->m_committed, exact - _a->m_committed))
+        {
+            return 0;
+        }
+        target = exact;
     }
     _a->m_committed = target;
     return 1;
@@ -584,6 +931,8 @@ static int rgm_arena_ensure_committed(Arena* _a, uint64_t _required_pos)
 
 /* Core aligned bump-allocation. Advances pos and returns the user pointer.
  * Returns 0 on out-of-memory or invalid args. */
+static void* rgm_arena_grow_alloc(Arena* _a, uint64_t _size, uint64_t _align);
+
 static void* rgm_arena_alloc_internal(Arena* _a, uint64_t _size, uint64_t _align)
 {
     /* Callers pass a validated power of two (>= 8); see rgArenaAllocAligned. */
@@ -603,9 +952,14 @@ static void* rgm_arena_alloc_internal(Arena* _a, uint64_t _size, uint64_t _align
 
     /* new_pos < user_off catches a uint64_t wrap when _size is pathologically
      * large; without it the wrapped value would compare under _a->m_reserved. */
-    if (new_pos < user_off || new_pos > _a->m_reserved)
+    if (user_off < _a->m_pos || new_pos < user_off)
     {
         return 0;
+    }
+    if (new_pos > _a->m_reserved)
+    {
+        return _a->m_backing == RGM_ARENA_BACKING_GROWABLE
+            ? rgm_arena_grow_alloc(_a, _size, _align) : 0;
     }
     if (!rgm_arena_ensure_committed(_a, new_pos))
     {
@@ -614,6 +968,70 @@ static void* rgm_arena_alloc_internal(Arena* _a, uint64_t _size, uint64_t _align
 
     _a->m_pos = new_pos;
     return _a->m_base + user_off;
+}
+
+/* Only capacity exhaustion grows the chain. A commit failure is a real resource
+ * failure, not a reason to reserve another block and retry indefinitely. Neither
+ * failure publishes a new active block or invalidates any earlier allocation. */
+static void* rgm_arena_grow_alloc(Arena* _a, uint64_t _size, uint64_t _align)
+{
+    rgm_arena_chain* c = rgm_arena_chain_of(_a);
+    if (_align > (uint64_t)SIZE_MAX || _size > (uint64_t)SIZE_MAX - (_align - 1u)) return 0;
+    const uint64_t used = c->active->prefix + _a->m_pos;
+    rgm_arena_chain_store(_a, c);
+    for (rgm_arena_block* b = c->active->next; b; b = b->next)
+    {
+        const uint64_t pad = rgm_align_padding((uintptr_t)b->base, _align);
+        if (_size > b->reserved || pad > b->reserved - _size) continue;
+        Arena view = rgm_arena_block_view(b);
+        void* p = rgm_arena_alloc_internal(&view, _size, _align);
+        if (!p) return 0;
+        b->pos = view.m_pos; b->committed = view.m_committed; b->prefix = used;
+        rgm_arena_chain_select(_a, c, b);
+        return p;
+    }
+
+    const uint64_t cap = c->initial > RGM_COMMIT_MAX_STEP ? c->initial : RGM_COMMIT_MAX_STEP;
+    const uint64_t next = c->growth > cap / 2u ? cap : c->growth * 2u;
+    const uint64_t need = _size + (_align - 1u);
+    const uint64_t request = need > next ? need : next;
+    const uint64_t page = rgm_page_size();
+    if (rgm_align_up_wraps(request, page)) return 0;
+    const uint64_t rounded = rgm_align_up(request, page);
+    /* UINT64_MAX is the invalid-save sentinel, so the logical address space
+     * must stay strictly below it, even on a platform able to reserve more. */
+    if (rounded > (uint64_t)SIZE_MAX || rounded >= UINT64_MAX - c->reserved) return 0;
+    Arena fresh = {0};
+    if (rgArenaCreateEx(&fresh, rounded, c->flags) != RGM_ERROR_OK) return 0;
+    void* p = rgm_arena_alloc_internal(&fresh, _size, _align);
+    rgm_arena_block* b = p ? (rgm_arena_block*)calloc(1, sizeof(*b)) : 0;
+    if (!b) { rgArenaDestroy(&fresh); return 0; }
+    b->base = fresh.m_base; b->reserved = fresh.m_reserved;
+    b->committed = fresh.m_committed; b->pos = fresh.m_pos; b->prefix = used;
+    c->last->next = b; c->last = b; c->reserved += b->reserved; c->growth = next;
+    rgm_arena_chain_select(_a, c, b);
+    return p;
+}
+
+static int32_t rgm_arena_create_growable(Arena* _arena, uint64_t _size, uint32_t _flags)
+{
+    /* Ordinary blocks preserve lazy commitment; huge-page hints would eagerly
+     * commit whole reservations on Windows. TOP_DOWN remains a useful hint. */
+    const uint32_t flags = _flags & RGM_ARENA_FLAG_TOP_DOWN;
+    const uint64_t page = rgm_page_size();
+    if (rgm_align_up_wraps(_size, page) || rgm_align_up(_size, page) > (uint64_t)SIZE_MAX)
+        return RGM_ERROR_ERR_OVERFLOW;
+    Arena first = {0};
+    const int32_t rc = rgArenaCreateEx(&first, _size, flags);
+    if (rc != RGM_ERROR_OK) return rc;
+    rgm_arena_chain* c = (rgm_arena_chain*)calloc(1, sizeof(*c));
+    rgm_arena_block* b = c ? (rgm_arena_block*)calloc(1, sizeof(*b)) : 0;
+    if (!b) { free(c); rgArenaDestroy(&first); return RGM_ERROR_ERR_NO_MEMORY; }
+    b->base = first.m_base; b->reserved = first.m_reserved; b->committed = first.m_committed;
+    c->first = c->active = c->last = b; c->reserved = c->initial = c->growth = b->reserved; c->flags = flags;
+    first.m_backing = RGM_ARENA_BACKING_GROWABLE; first.m_file = (uint64_t)(uintptr_t)c;
+    *_arena = first;
+    return RGM_ERROR_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -635,8 +1053,16 @@ int32_t rgArenaCreateEx(Arena* _arena, uint64_t _arenaSize, uint32_t _flags)
     {
         return RGM_ERROR_ERR_INVALID;
     }
+    if (_flags & RGM_ARENA_FLAG_GROWABLE)
+    {
+        return rgm_arena_create_growable(_arena, _arenaSize, _flags);
+    }
 
     uint64_t      page    = rgm_page_size();
+    if (rgm_align_up_wraps(_arenaSize, page))
+    {
+        return RGM_ERROR_ERR_OVERFLOW;   /* page round-up would wrap to 0 */
+    }
     uint64_t      request = rgm_align_up(_arenaSize, page);
     rgm_vm_result r       = rgm_vm_reserve(request, _flags);
     if (r.base == 0)
@@ -648,8 +1074,9 @@ int32_t rgArenaCreateEx(Arena* _arena, uint64_t _arenaSize, uint32_t _flags)
     _arena->m_reserved  = r.reserved;
     _arena->m_committed = r.committed; /* non-zero on the eager-commit huge-pages path. */
     _arena->m_pos       = 0;
-    _arena->m_backing   = RGM_ARENA_BACKING_ANON;
+    _arena->m_backing   = r.large ? RGM_ARENA_BACKING_ANON_LARGE : RGM_ARENA_BACKING_ANON;
     _arena->m_file      = 0;
+    _arena->m_readOnly  = 0;
     return RGM_ERROR_OK;
 }
 
@@ -659,6 +1086,21 @@ int32_t rgArenaCreateEx(Arena* _arena, uint64_t _arenaSize, uint32_t _flags)
  * allocations land directly in the file and survive process exit. Combined
  * with the offset-based HashMap (rgHashMapSave / rgHashMapOpen) this gives a
  * persistent, position-independent on-disk hash map. See rg_memory.h. */
+/* Validate the rounded size before any create can truncate an existing file.
+ * File lengths use signed LARGE_INTEGER / off_t even on 64-bit targets. */
+static int rgm_shared_size_overflows(uint64_t _size)
+{
+    const uint64_t page = rgm_page_size();
+    if (rgm_align_up_wraps(_size, page)) return 1;
+    const uint64_t rounded = rgm_align_up(_size, page);
+#if RGM_PLATFORM_WINDOWS
+    const uint64_t fileMax = (uint64_t)INT64_MAX;
+#else
+    const uint64_t fileMax = (UINT64_C(1) << (sizeof(off_t) * 8u - 1u)) - 1u;
+#endif
+    return rounded > fileMax || rounded > (uint64_t)SIZE_MAX;
+}
+
 int32_t rgArenaCreateShared(Arena* _arena, const char* _path, uint64_t _arenaSize)
 {
     if (_arena == 0 || _path == 0 || _arenaSize == 0)
@@ -666,6 +1108,10 @@ int32_t rgArenaCreateShared(Arena* _arena, const char* _path, uint64_t _arenaSiz
         return RGM_ERROR_ERR_INVALID;
     }
 
+    if (rgm_shared_size_overflows(_arenaSize))
+    {
+        return RGM_ERROR_ERR_OVERFLOW;   /* checked before the create truncates anything at _path */
+    }
     uint64_t      size = rgm_align_up(_arenaSize, rgm_page_size());
     rgm_vm_result r    = rgm_vm_map_file(_path, size, 0 /*create*/, 0 /*rw*/, 0 /*keep file*/);
     if (r.base == 0)
@@ -679,6 +1125,7 @@ int32_t rgArenaCreateShared(Arena* _arena, const char* _path, uint64_t _arenaSiz
     _arena->m_pos       = 0;
     _arena->m_backing   = RGM_ARENA_BACKING_FILE;
     _arena->m_file      = r.file;
+    _arena->m_readOnly  = 0;
     return RGM_ERROR_OK;
 }
 
@@ -692,6 +1139,10 @@ int32_t rgArenaCreateSharedTemp(Arena* _arena, const char* _path, uint64_t _aren
         return RGM_ERROR_ERR_INVALID;
     }
 
+    if (rgm_shared_size_overflows(_arenaSize))
+    {
+        return RGM_ERROR_ERR_OVERFLOW;
+    }
     uint64_t      size = rgm_align_up(_arenaSize, rgm_page_size());
     rgm_vm_result r    = rgm_vm_map_file(_path, size, 0 /*create*/, 0 /*rw*/, 1 /*delete on close*/);
     if (r.base == 0)
@@ -705,6 +1156,7 @@ int32_t rgArenaCreateSharedTemp(Arena* _arena, const char* _path, uint64_t _aren
     _arena->m_pos       = 0;
     _arena->m_backing   = RGM_ARENA_BACKING_FILE;
     _arena->m_file      = r.file;
+    _arena->m_readOnly  = 0;
     return RGM_ERROR_OK;
 }
 
@@ -731,6 +1183,7 @@ int32_t rgArenaOpenShared(Arena* _arena, const char* _path, int _readOnly)
     _arena->m_pos       = r.reserved; /* rgHashMapOpen resets to the stored high-water. */
     _arena->m_backing   = RGM_ARENA_BACKING_FILE;
     _arena->m_file      = r.file;
+    _arena->m_readOnly  = _readOnly ? 1u : 0u;   /* every allocation fails (rgArenaAlloc*) */
     return RGM_ERROR_OK;
 }
 
@@ -769,20 +1222,26 @@ int rgArenaIsValid(Arena* _arena)
 int32_t rgVmPathSupportsSparse(const char* _path)
 {
 #if RGM_PLATFORM_WINDOWS
-    char  root[MAX_PATH];
-    DWORD flags = 0;
+    wchar_t wpath[1024];
+    wchar_t root[MAX_PATH];
+    DWORD   flags = 0;
 
     if (!_path || !_path[0])
     {
         return -1;
     }
-    /* Resolve the mount point (works on a path that does not exist yet, as long
-     * as an ancestor does - which is the case for a temp-file prefix). */
-    if (!GetVolumePathNameA(_path, root, (DWORD)sizeof(root)))
+    /* UTF-8 or ANSI path (rgm_path_to_wide): a GUI scratch folder under a non-ANSI user name must still resolve. */
+    if (!rgm_path_to_wide(_path, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))))
     {
         return -1;
     }
-    if (!GetVolumeInformationA(root, 0, 0, 0, 0, &flags, 0, 0))
+    /* Resolve the mount point (works on a path that does not exist yet, as long
+     * as an ancestor does - which is the case for a temp-file prefix). */
+    if (!GetVolumePathNameW(wpath, root, (DWORD)(sizeof(root) / sizeof(root[0]))))
+    {
+        return -1;
+    }
+    if (!GetVolumeInformationW(root, 0, 0, 0, 0, &flags, 0, 0))
     {
         return -1;
     }
@@ -877,13 +1336,36 @@ void rgArenaDestroy(Arena* _arena)
     {
         return;
     }
-    rgm_vm_release(_arena->m_base, _arena->m_reserved, _arena->m_backing, _arena->m_file);
+#if RGM_PLATFORM_WINDOWS
+    /* Temp arenas only (persistent shared files are not registered). Detached while the view is still ours - see
+     * rgm_temp_take - and unlinked after the unmap + handle close below. */
+    rgm_temp_ent* temp = (_arena->m_backing == RGM_ARENA_BACKING_FILE) ? rgm_temp_take(_arena->m_base) : 0;
+#endif
+    if (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE)
+    {
+        rgm_arena_chain* c = rgm_arena_chain_of(_arena);
+        for (rgm_arena_block* b = c->first; b;)
+        {
+            rgm_arena_block* next = b->next;
+            rgm_vm_release(b->base, b->reserved, RGM_ARENA_BACKING_ANON, 0);
+            free(b); b = next;
+        }
+        free(c);
+    }
+    else rgm_vm_release(_arena->m_base, _arena->m_reserved, _arena->m_backing, _arena->m_file);
+#if RGM_PLATFORM_WINDOWS
+    if (temp)
+    {
+        rgm_temp_finish(temp);
+    }
+#endif
     _arena->m_base      = 0;
     _arena->m_reserved  = 0;
     _arena->m_committed = 0;
     _arena->m_pos       = 0;
     _arena->m_backing   = RGM_ARENA_BACKING_ANON;
     _arena->m_file      = 0;
+    _arena->m_readOnly  = 0;
 }
 
 /* Reset the bump pointer to 0; keeps committed pages hot for reuse. */
@@ -893,14 +1375,22 @@ void rgArenaClear(Arena* _arena)
     {
         return;
     }
-    _arena->m_pos = 0;
+    if (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE)
+    {
+        rgm_arena_chain* c = rgm_arena_chain_of(_arena);
+        rgm_arena_chain_store(_arena, c);
+        for (rgm_arena_block* b = c->first; b; b = b->next) { b->pos = 0; b->prefix = 0; }
+        c->growth = c->initial;
+        rgm_arena_chain_select(_arena, c, c->first);
+    }
+    else _arena->m_pos = 0;
     /* Committed pages are intentionally kept hot for reuse. */
 }
 
 /* Default-aligned (16-byte) bump allocation, with an inlined fast path for the common case. */
 void* rgArenaAlloc(Arena* restrict _arena, uint64_t _size)
 {
-    if (!rgm_arena_is_live(_arena) || _size == 0)
+    if (!rgm_arena_is_live(_arena) || _size == 0 || _arena->m_readOnly)
     {
         return 0;
     }
@@ -915,7 +1405,7 @@ void* rgArenaAlloc(Arena* restrict _arena, uint64_t _size)
     uint64_t  pad      = rgm_align_padding(target, RGM_ARENA_DEFAULT_ALIGN);
     uint64_t  user_off = _arena->m_pos + pad;
     uint64_t  new_pos  = user_off + size;
-    if (new_pos >= user_off && new_pos <= _arena->m_committed)
+    if (user_off >= _arena->m_pos && new_pos >= user_off && new_pos <= _arena->m_committed)
     {
         _arena->m_pos = new_pos;
         return _arena->m_base + user_off;
@@ -929,7 +1419,7 @@ void* rgArenaAlloc(Arena* restrict _arena, uint64_t _size)
 /* Bump allocation with a caller-specified power-of-two alignment. */
 void* rgArenaAllocAligned(Arena* restrict _arena, uint64_t _size, uint64_t _alignment)
 {
-    if (!rgm_arena_is_live(_arena) || _size == 0)
+    if (!rgm_arena_is_live(_arena) || _size == 0 || _arena->m_readOnly)
     {
         return 0;
     }
@@ -939,7 +1429,11 @@ void* rgArenaAllocAligned(Arena* restrict _arena, uint64_t _size, uint64_t _alig
      * would silently succeed with an 8-aligned pointer that does not honour
      * the request. The padding mask math is only valid for powers of two. */
     uint64_t align = (uint64_t)_alignment;
-    if (align & (align - 1))
+    if (align == 0)
+    {
+        align = RGM_ARENA_DEFAULT_ALIGN;
+    }
+    if (align > (uint64_t)SIZE_MAX || (align & (align - 1)))
     {
         return 0;
     }
@@ -954,7 +1448,7 @@ void* rgArenaAllocAligned(Arena* restrict _arena, uint64_t _size, uint64_t _alig
         uint64_t  user_off = _arena->m_pos + pad;
         uint64_t  new_pos  = user_off + size;
         /* See rgArenaAlloc for the new_pos >= user_off rationale. */
-        if (new_pos >= user_off && new_pos <= _arena->m_committed)
+        if (user_off >= _arena->m_pos && new_pos >= user_off && new_pos <= _arena->m_committed)
         {
             _arena->m_pos = new_pos;
             return _arena->m_base + user_off;
@@ -969,6 +1463,13 @@ void rgArenaPop(Arena* _arena, uint64_t _size)
 {
     if (!rgm_arena_is_live(_arena))
     {
+        return;
+    }
+    if (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE && _size > _arena->m_pos)
+    {
+        const uint64_t used = rgArenaUsed(_arena);
+        if (_size > used) { RGM_FAIL("rgArenaPop: size exceeds current position"); return; }
+        rgArenaRestore(_arena, used - _size);
         return;
     }
     if ((uint64_t)_size > _arena->m_pos)
@@ -986,12 +1487,12 @@ void rgArenaPopAligned(Arena* _arena, uint64_t _size, uint64_t _alignment)
     {
         return;
     }
-    if ((uint64_t)_size > _arena->m_pos)
+    if ((uint64_t)_size > rgArenaUsed(_arena))
     {
         RGM_FAIL("rgArenaPopAligned: size exceeds current position");
         return;
     }
-    _arena->m_pos -= (uint64_t)_size;
+    rgArenaPop(_arena, _size);
 
     if (_alignment > 1)
     {
@@ -1008,7 +1509,7 @@ void rgArenaPopAligned(Arena* _arena, uint64_t _size, uint64_t _alignment)
  * returns 0). */
 ArenaSavePoint rgArenaSave(Arena* _arena)
 {
-    return rgm_arena_is_live(_arena) ? _arena->m_pos : RGM_ARENA_INVALID_SAVE_POINT;
+    return rgm_arena_is_live(_arena) ? rgArenaUsed(_arena) : RGM_ARENA_INVALID_SAVE_POINT;
 }
 
 /* Rewind to a previously captured save point.
@@ -1024,24 +1525,81 @@ void rgArenaRestore(Arena* _arena, ArenaSavePoint _save)
     {
         return;
     }
-    if (_save > _arena->m_pos)
+    if (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE)
     {
-        RGM_FAIL("rgArenaRestore: save point is ahead of current position");
-        return;
+        rgm_arena_chain* c = rgm_arena_chain_of(_arena);
+        const uint64_t activePrefix = c->active->prefix;
+        if (_save > activePrefix + _arena->m_pos)
+        {
+            RGM_FAIL("rgArenaRestore: save point is ahead of current position");
+            return;
+        }
+        /* A save point inside the active block - every scratch scope that did not cross a block boundary - is a
+         * plain rewind of the mirrored position: the blocks after the active one are already empty and the ones
+         * before it are untouched, so the chain walk below would select this same block with this same position.
+         * STRICTLY inside: a save point equal to the block's start is left to the walk, which hands it to the
+         * earlier block that ends there (unchanged behaviour). MEASURED: scratch save / alloc / restore on a
+         * 14-block chain 11.2 -> 4.2 ns. */
+        if (_save > activePrefix)
+        {
+            _arena->m_pos = _save - activePrefix;
+            return;
+        }
+        rgm_arena_chain_store(_arena, c);
+        uint64_t prefix = 0;
+        for (rgm_arena_block* b = c->first; b; b = b->next)
+        {
+            if (_save <= prefix + b->pos)
+            {
+                b->prefix = prefix; b->pos = _save - prefix;
+                for (rgm_arena_block* tail = b->next; tail; tail = tail->next) tail->pos = 0;
+                rgm_arena_chain_select(_arena, c, b);
+                return;
+            }
+            prefix += b->pos;
+        }
     }
-    _arena->m_pos = _save;
+    else
+    {
+        if (_save > _arena->m_pos)
+        {
+            RGM_FAIL("rgArenaRestore: save point is ahead of current position");
+            return;
+        }
+        _arena->m_pos = _save;
+    }
 }
 
 /* Current high-water mark in bytes, including any alignment padding. */
 uint64_t rgArenaUsed(Arena* _arena)
 {
-    return rgm_arena_is_live(_arena) ? _arena->m_pos : 0;
+    if (!rgm_arena_is_live(_arena)) return 0;
+    return _arena->m_pos + (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE
+        ? rgm_arena_chain_of(_arena)->active->prefix : 0);
 }
 
 /* Total reserved bytes (may exceed the create-time request after page round-up). */
 uint64_t rgArenaCapacity(Arena* _arena)
 {
-    return rgm_arena_is_live(_arena) ? _arena->m_reserved : 0;
+    if (!rgm_arena_is_live(_arena)) return 0;
+    return _arena->m_backing == RGM_ARENA_BACKING_GROWABLE
+        ? rgm_arena_chain_of(_arena)->reserved : _arena->m_reserved;
+}
+
+uint64_t rgArenaCommitted(Arena* _arena)
+{
+    if (!rgm_arena_is_live(_arena)) return 0;
+    if (_arena->m_backing != RGM_ARENA_BACKING_GROWABLE) return _arena->m_committed;
+    rgm_arena_chain* c = rgm_arena_chain_of(_arena);
+    rgm_arena_chain_store(_arena, c);
+    uint64_t committed = 0;
+    for (rgm_arena_block* b = c->first; b; b = b->next) committed += b->committed;
+    return committed;
+}
+
+int32_t rgArenaIsGrowable(const Arena* _arena)
+{
+    return rgm_arena_is_live(_arena) && _arena->m_backing == RGM_ARENA_BACKING_GROWABLE;
 }
 
 /* Shared shrink core: decommit pages above the high-water mark plus _slackBytes
@@ -1053,9 +1611,29 @@ static void rgm_arena_shrink_keep(Arena* _arena, uint64_t _slackBytes)
     {
         return;
     }
+    if (_arena->m_backing == RGM_ARENA_BACKING_GROWABLE)
+    {
+        if (_slackBytes > UINT64_MAX - rgArenaUsed(_arena)) return;
+        rgm_arena_chain* c = rgm_arena_chain_of(_arena);
+        rgm_arena_chain_store(_arena, c);
+        int pastActive = 0;
+        for (rgm_arena_block* b = c->first; b; b = b->next)
+        {
+            Arena view = rgm_arena_block_view(b);
+            if (b == c->active) pastActive = 1;
+            const uint64_t available = b->reserved - b->pos;
+            const uint64_t slack = pastActive ? (_slackBytes < available ? _slackBytes : available) : 0;
+            rgm_arena_shrink_keep(&view, slack);
+            b->committed = view.m_committed;
+            if (pastActive) _slackBytes -= slack;
+        }
+        rgm_arena_chain_select(_arena, c, c->active);
+        return;
+    }
     /* A file view is fully backed by the file; partial decommit does not
-     * apply and would corrupt the mapping. Leave it intact. */
-    if (_arena->m_backing == RGM_ARENA_BACKING_FILE)
+     * apply and would corrupt the mapping. Leave it intact. Eager-commit
+     * large pages are left intact too (see RGM_ARENA_BACKING_ANON_LARGE). */
+    if (_arena->m_backing != RGM_ARENA_BACKING_ANON)
     {
         return;
     }
@@ -1069,8 +1647,9 @@ static void rgm_arena_shrink_keep(Arena* _arena, uint64_t _slackBytes)
     {
         return;                     /* keep + slack would overflow -> retain all */
     }
-    uint64_t newCommitted = rgm_align_up(keep + _slackBytes, page);
-    if (newCommitted < keep)
+    uint64_t requested = keep + _slackBytes;
+    uint64_t newCommitted = rgm_align_up(requested, page);
+    if (newCommitted < requested)
     {
         return;                     /* align_up wrapped near the top -> retain all */
     }
@@ -1118,6 +1697,23 @@ void rgArenaShrinkKeep(Arena* _arena, uint64_t _slackBytes)
     rgm_arena_shrink_keep(_arena, _slackBytes);
 }
 
+uint64_t rgArenaDecommitRange(Arena* _arena, uint64_t _beginOffset, uint64_t _endOffset)
+{
+    if (!rgm_arena_is_live(_arena) || _arena->m_backing != RGM_ARENA_BACKING_ANON
+     || _beginOffset >= _endOffset || _endOffset > _arena->m_pos) return 0;
+    const uint64_t page = rgm_page_size();
+    const uint64_t begin = rgm_align_up(_beginOffset, page);
+    const uint64_t end = _endOffset & ~(page - 1u);
+    if (begin < _beginOffset || begin >= end || end > _arena->m_committed) return 0;
+#if RGM_PLATFORM_WINDOWS
+    if (!VirtualFree(_arena->m_base + begin, (SIZE_T)(end - begin), MEM_DECOMMIT)) return 0;
+#else
+    if (madvise(_arena->m_base + begin, (uint64_t)(end - begin), MADV_DONTNEED) != 0) return 0;
+    if (mprotect(_arena->m_base + begin, (uint64_t)(end - begin), PROT_NONE) != 0) return 0;
+#endif
+    return end - begin;
+}
+
 void rgArenaDecommitFront(Arena* _arena, uint64_t _upToOffset)
 {
     if (!rgm_arena_is_live(_arena))
@@ -1125,7 +1721,7 @@ void rgArenaDecommitFront(Arena* _arena, uint64_t _upToOffset)
         return;
     }
     /* File views are fully backed by the file; partial decommit would corrupt the mapping. */
-    if (_arena->m_backing == RGM_ARENA_BACKING_FILE)
+    if (_arena->m_backing == RGM_ARENA_BACKING_FILE || _arena->m_backing == RGM_ARENA_BACKING_GROWABLE)
     {
         return;
     }

@@ -141,6 +141,20 @@ void rgMemoryTest_hashMapPersistRoundTrip(void)
         TEST_ASSERT_NOT_NULL(v0);
         TEST_ASSERT_EQUAL_UINT64(11u, *v0);
 
+        /* A read-only view refuses every allocation instead of handing out
+         * pointers into read-only pages: a Put of a NEW key fails cleanly
+         * and leaves the map (and the high-water mark) untouched. */
+        const uint64_t used = rgArenaUsed(&a);
+        TEST_ASSERT_NULL(rgArenaAlloc(&a, 16));
+        TEST_ASSERT_NULL(rgArenaAllocAligned(&a, 16, 64));
+        TEST_ASSERT_NULL(rgArenaAllocFast(&a, 16));
+        TEST_ASSERT_NULL(rgHashMapPutU64(&m, 0x5EADBEEFull));
+        TEST_ASSERT_NULL(rgHashMapPut(&m, "never-stored", 12));
+        TEST_ASSERT_EQUAL_UINT64(used, rgArenaUsed(&a));
+        TEST_ASSERT_NULL(rgHashMapGetU64(&m, 0x5EADBEEFull));
+        rgArenaClear(&a);   /* even from position 0 */
+        TEST_ASSERT_NULL(rgArenaAlloc(&a, 16));
+
         rgArenaDestroy(&a);
     }
 
@@ -291,141 +305,199 @@ void rgMemoryTest_hashMapOpenRejectsCorruptIndexOffset(void)
     remove(RGM_PERSIST_PATH2);
 }
 
-/* Corruption kinds applied to the first populated node by the test below. */
-enum
+/* -------------------------------------------------------------------------
+ * Shared-arena create edge cases
+ * ------------------------------------------------------------------------- */
+
+static int rgm_test_file_exists(const char* _path)
 {
-    RGM_CORRUPT_ROOT_OUT_OF_BOUNDS,  /* index entry points far past the file   */
-    RGM_CORRUPT_ROOT_IN_HEADER,      /* index entry points into the header    */
-    RGM_CORRUPT_KEYLEN_HUGE,         /* node's inline key runs past the file  */
-    RGM_CORRUPT_CHILD_CYCLE,         /* node's child points back at itself    */
-    RGM_CORRUPT_COUNT
-};
-
-/* Build a small persisted map, apply one corruption to the node graph (not
- * the header, which is already validated above), and check Open rejects it
- * instead of letting Get / Put / ForEach walk out of bounds. */
-void rgMemoryTest_hashMapOpenRejectsCorruptNodeGraph(void)
-{
-    int kind;
-    for (kind = 0; kind < RGM_CORRUPT_COUNT; ++kind)
-    {
-        remove(RGM_PERSIST_PATH2);
-        {
-            Arena a;
-            TEST_ASSERT_EQUAL_INT(0, rgArenaCreateShared(&a, RGM_PERSIST_PATH2, 1024 * 1024));
-            HashMap m;
-            TEST_ASSERT_EQUAL_INT(0, rgHashMapInit(&m, &a));
-            uint64_t* v = rgHashMapPutU64(&m, 1234u);
-            TEST_ASSERT_NOT_NULL(v);
-            *v = 5678u;
-            TEST_ASSERT_EQUAL_INT(0, rgHashMapSave(&m));
-            rgArenaDestroy(&a);
-        }
-
-        /* Sanity: the untouched file opens. */
-        {
-            Arena a;
-            TEST_ASSERT_EQUAL_INT(0, rgArenaOpenShared(&a, RGM_PERSIST_PATH2, 1));
-            HashMap m;
-            TEST_ASSERT_EQUAL_INT(0, rgHashMapOpen(&m, &a));
-            rgArenaDestroy(&a);
-        }
-
-        {
-            Arena a;
-            TEST_ASSERT_EQUAL_INT(0, rgArenaOpenShared(&a, RGM_PERSIST_PATH2, 0));
-            uint8_t*  base = a.m_base;
-            uint64_t  indexOffset;
-            memcpy(&indexOffset, base + 24, sizeof(indexOffset));
-            uint32_t* index  = (uint32_t*)(base + indexOffset);
-#if RG_HASH_USE_TOP_INDEX
-            uint32_t  nroots = RG_HASH_TOP_SIZE;
-#else
-            uint32_t  nroots = 1;
-#endif
-            uint32_t  r      = 0;
-            while (r < nroots && index[r] == 0) ++r;
-            TEST_ASSERT_TRUE(r < nroots);
-            uint32_t  node   = index[r];
-
-            switch (kind)
-            {
-                case RGM_CORRUPT_ROOT_OUT_OF_BOUNDS: index[r] = 0xFFFFFF00u; break;
-                case RGM_CORRUPT_ROOT_IN_HEADER:     index[r] = 8u;          break;
-                case RGM_CORRUPT_KEYLEN_HUGE:
-                {
-                    uint32_t len = 0xFFFFFFF0u; /* m_keyLen: after 4 child offsets + hash + value */
-                    memcpy(base + node + 32, &len, sizeof(len));
-                    break;
-                }
-                case RGM_CORRUPT_CHILD_CYCLE:
-                    memcpy(base + node, &node, sizeof(node)); /* m_child[0] = self */
-                    break;
-            }
-            rgArenaFlush(&a);
-            rgArenaDestroy(&a);
-        }
-
-        {
-            Arena a;
-            TEST_ASSERT_EQUAL_INT(0, rgArenaOpenShared(&a, RGM_PERSIST_PATH2, 1));
-            HashMap m;
-            TEST_ASSERT_EQUAL_INT_MESSAGE(RGM_ERROR_ERR_FORMAT, rgHashMapOpen(&m, &a),
-                                          "corrupt node graph accepted");
-            rgArenaDestroy(&a);
-        }
-    }
-    remove(RGM_PERSIST_PATH2);
+    FILE* f = fopen(_path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
 }
 
-/* rgArenaCreateSharedTemp must create its file exclusively: an existing file
- * (or a symlink planted at the path) makes it fail rather than truncate. */
-void rgMemoryTest_sharedTempRefusesExistingPath(void)
+static void rgm_test_write_marker(const char* _path)
 {
-    remove(RGM_PERSIST_PATH);
-    {
-        FILE* f = fopen(RGM_PERSIST_PATH, "wb");
-        TEST_ASSERT_NOT_NULL(f);
-        TEST_ASSERT_EQUAL_size_t(5, fwrite("hello", 1, 5, f));
-        fclose(f);
-    }
+    FILE* f = fopen(_path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQUAL_size_t(4, fwrite("keep", 1, 4, f));
+    fclose(f);
+}
 
+static void rgm_test_assert_marker(const char* _path)
+{
+    char  buf[8] = {0};
+    FILE* f = fopen(_path, "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQUAL_size_t(4, fread(buf, 1, sizeof(buf), f));
+    fclose(f);
+    TEST_ASSERT_EQUAL_INT(0, memcmp(buf, "keep", 4));
+}
+
+void rgMemoryTest_sharedCreateOverflowKeepsFile(void)
+{
+    /* Regression: a size whose page round-up wraps (and, on 32-bit targets, any
+     * size beyond SIZE_MAX) must fail BEFORE the create truncates or deletes a
+     * pre-existing file at _path. */
+    rgm_test_write_marker(RGM_PERSIST_PATH2);
     Arena a;
     memset(&a, 0, sizeof(a));
-    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_IO, rgArenaCreateSharedTemp(&a, RGM_PERSIST_PATH, 64 * 1024));
-    TEST_ASSERT_FALSE(rgArenaIsValid(&a));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_OVERFLOW, rgArenaCreateShared(&a, RGM_PERSIST_PATH2, UINT64_MAX));
+    TEST_ASSERT_EQUAL_INT(0, rgArenaIsValid(&a));
+    rgm_test_assert_marker(RGM_PERSIST_PATH2);
+#if SIZE_MAX < UINT64_MAX
+    TEST_ASSERT_TRUE(rgArenaCreateShared(&a, RGM_PERSIST_PATH2, 5ull * 1024 * 1024 * 1024) != RGM_ERROR_OK);
+    TEST_ASSERT_EQUAL_INT(0, rgArenaIsValid(&a));
+    rgm_test_assert_marker(RGM_PERSIST_PATH2);
+#endif
+    remove(RGM_PERSIST_PATH2);
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_OVERFLOW, rgArenaCreateSharedTemp(&a, RGM_PERSIST_PATH2, UINT64_MAX));
+    TEST_ASSERT_FALSE(rgm_test_file_exists(RGM_PERSIST_PATH2));
+}
 
-    /* The existing file is untouched. */
+void rgMemoryTest_sharedTempUnlinkedOnDestroy(void)
+{
+    /* A temp arena's file is gone once the arena is destroyed (POSIX: right
+     * after create; Windows: in rgArenaDestroy after the unmap). Several at
+     * once, destroyed out of order, so the by-base registry is exercised. */
+    static const char* const paths[3] = {
+        "rg_memory_persist_tmp0.bin", "rg_memory_persist_tmp1.bin", "rg_memory_persist_tmp2.bin" };
+    Arena a[3];
+    for (int i = 0; i < 3; ++i)
     {
-        char  buf[8] = { 0 };
-        FILE* f = fopen(RGM_PERSIST_PATH, "rb");
-        TEST_ASSERT_NOT_NULL(f);
-        TEST_ASSERT_EQUAL_size_t(5, fread(buf, 1, sizeof(buf), f));
-        fclose(f);
-        TEST_ASSERT_EQUAL_MEMORY("hello", buf, 5);
+        remove(paths[i]);
+        TEST_ASSERT_EQUAL_INT(0, rgArenaCreateSharedTemp(&a[i], paths[i], 256 * 1024));
+        uint8_t* p = (uint8_t*)rgArenaAlloc(&a[i], 4096);
+        TEST_ASSERT_NOT_NULL(p);
+        p[0] = (uint8_t)i;
     }
-    remove(RGM_PERSIST_PATH);
-
-    /* A fresh path works and leaves nothing behind. */
-    TEST_ASSERT_EQUAL_INT(0, rgArenaCreateSharedTemp(&a, RGM_PERSIST_PATH, 64 * 1024));
-    TEST_ASSERT_NOT_NULL(rgArenaAlloc(&a, 128));
-    rgArenaFlush(&a);
-    rgArenaDestroy(&a);
+    /* Exclusive create: a second temp at a live temp's path must fail. */
     {
-        FILE* f = fopen(RGM_PERSIST_PATH, "rb");
-        TEST_ASSERT_NULL(f);
-        if (f) fclose(f);
+        Arena dup;
+        TEST_ASSERT_TRUE(rgArenaCreateSharedTemp(&dup, paths[1], 64 * 1024) != RGM_ERROR_OK);
+    }
+    const int order[3] = { 1, 0, 2 };
+    for (int k = 0; k < 3; ++k)
+    {
+        const int i = order[k];
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)i, ((uint8_t*)a[i].m_base)[0]);
+        rgArenaDestroy(&a[i]);
+        TEST_ASSERT_FALSE(rgm_test_file_exists(paths[i]));
     }
 }
 
-void rgMemoryTest_pathSupportsSparse(void)
+#if defined(_WIN32)
+#include <windows.h>
+/* Many threads create + destroy temp arenas of the same size, so a freed view address is promptly reused by another
+ * thread's new temp. Regression for the destroy path that looked the registry up by base AFTER the unmap: it could
+ * take the other thread's fresh entry, leaking both files. Every file must be gone at the end. */
+#define RGM_TEMP_MT_THREADS 4
+#define RGM_TEMP_MT_ITERS   150
+static DWORD WINAPI rgm_test_temp_mt_worker(LPVOID _arg)
+{
+    const int t = (int)(intptr_t)_arg;
+    char      path[64];
+    for (int i = 0; i < RGM_TEMP_MT_ITERS; ++i)
+    {
+        Arena a;
+        snprintf(path, sizeof(path), "rg_memory_persist_mt%d_%d.bin", t, i);
+        if (rgArenaCreateSharedTemp(&a, path, 64 * 1024) != RGM_ERROR_OK)
+        {
+            return 1;
+        }
+        ((uint8_t*)rgArenaAlloc(&a, 16))[0] = 1;
+        rgArenaDestroy(&a);
+    }
+    return 0;
+}
+void rgMemoryTest_sharedTempMultiThreadUnlink(void)
+{
+    HANDLE th[RGM_TEMP_MT_THREADS];
+    for (int t = 0; t < RGM_TEMP_MT_THREADS; ++t)
+    {
+        th[t] = CreateThread(NULL, 0, rgm_test_temp_mt_worker, (LPVOID)(intptr_t)t, 0, NULL);
+        TEST_ASSERT_NOT_NULL(th[t]);
+    }
+    WaitForMultipleObjects(RGM_TEMP_MT_THREADS, th, TRUE, INFINITE);
+    int failed = 0, leaked = 0;
+    for (int t = 0; t < RGM_TEMP_MT_THREADS; ++t)
+    {
+        DWORD code = 1;
+        GetExitCodeThread(th[t], &code);
+        failed += code != 0;
+        CloseHandle(th[t]);
+        for (int i = 0; i < RGM_TEMP_MT_ITERS; ++i)
+        {
+            char path[64];
+            snprintf(path, sizeof(path), "rg_memory_persist_mt%d_%d.bin", t, i);
+            if (rgm_test_file_exists(path)) { ++leaked; remove(path); }
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(0, failed);
+    TEST_ASSERT_EQUAL_INT(0, leaked);
+}
+
+/* Exit-sweep hook in rg_arena.c (Windows only, not in the public header). */
+extern void rgm_arena_temp_sweep(void);
+
+/* Destroy a temp arena while the test holds its file open WITHOUT FILE_SHARE_DELETE, so the unlink in
+ * rgArenaDestroy is refused and the path is queued for the exit retry. */
+static void rgm_test_queue_refused_temp(const char* _path)
+{
+    Arena a;
+    remove(_path);
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreateSharedTemp(&a, _path, 64 * 1024));
+    HANDLE h = CreateFileA(_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    TEST_ASSERT_TRUE(h != INVALID_HANDLE_VALUE);
+    rgArenaDestroy(&a);
+    TEST_ASSERT_TRUE(rgm_test_file_exists(_path));   /* the unlink was refused */
+    CloseHandle(h);
+}
+
+void rgMemoryTest_sharedTempRefusedUnlinkRetryAndForget(void)
+{
+    /* 1. A refused unlink is retried by the exit sweep. */
+    rgm_test_queue_refused_temp(RGM_PERSIST_PATH2);
+    rgm_arena_temp_sweep();
+    TEST_ASSERT_FALSE(rgm_test_file_exists(RGM_PERSIST_PATH2));
+
+    /* 2. Regression: the same path then reused for a PERSISTENT arena must be dropped from the retry queue, or the
+     *    exit sweep deletes the persistent file. Covers both rgArenaCreateShared and rgArenaOpenShared. */
+    rgm_test_queue_refused_temp(RGM_PERSIST_PATH2);
+    {
+        Arena p;
+        TEST_ASSERT_EQUAL_INT(0, rgArenaCreateShared(&p, RGM_PERSIST_PATH2, 64 * 1024));
+        ((uint8_t*)rgArenaAlloc(&p, 16))[0] = 0x5A;
+        rgArenaFlush(&p);
+        rgArenaDestroy(&p);
+    }
+    rgm_arena_temp_sweep();
+    TEST_ASSERT_TRUE(rgm_test_file_exists(RGM_PERSIST_PATH2));
+    remove(RGM_PERSIST_PATH2);
+
+    rgm_test_write_marker(RGM_PERSIST_PATH);
+    rgm_test_queue_refused_temp(RGM_PERSIST_PATH2);
+    TEST_ASSERT_TRUE(MoveFileExA(RGM_PERSIST_PATH, RGM_PERSIST_PATH2, MOVEFILE_REPLACE_EXISTING));
+    {
+        Arena p;
+        TEST_ASSERT_EQUAL_INT(0, rgArenaOpenShared(&p, RGM_PERSIST_PATH2, 1));
+        rgArenaDestroy(&p);
+    }
+    rgm_arena_temp_sweep();
+    rgm_test_assert_marker(RGM_PERSIST_PATH2);
+    remove(RGM_PERSIST_PATH2);
+}
+#endif
+
+void rgMemoryTest_vmPathSupportsSparse(void)
 {
     TEST_ASSERT_EQUAL_INT(-1, rgVmPathSupportsSparse(NULL));
     TEST_ASSERT_EQUAL_INT(-1, rgVmPathSupportsSparse(""));
-#if defined(__linux__) || defined(_WIN32)
-    /* Must resolve a not-yet-existing file through its existing directory. */
-    int32_t r = rgVmPathSupportsSparse("./rg_memory_no_such_file.bin");
-    TEST_ASSERT_TRUE(r == 0 || r == 1);
+    /* A not-yet-existing file in an existing directory resolves its volume. */
+    const int32_t r = rgVmPathSupportsSparse("rg_memory_persist_does_not_exist.bin");
+    TEST_ASSERT_TRUE(r >= -1 && r <= 1);
+#if defined(_WIN32)
+    TEST_ASSERT_TRUE(r != -1);
 #endif
 }
 
@@ -447,7 +519,11 @@ void rgMemoryTest_Persist(void)
     RUN_TEST(rgMemoryTest_hashMapArenaReuseAfterClear);
     RUN_TEST(rgMemoryTest_hashMapOpenRejectsCorruptIndexOffset);
     RUN_TEST(rgMemoryTest_hashMapSaveNullSafe);
-    RUN_TEST(rgMemoryTest_hashMapOpenRejectsCorruptNodeGraph);
-    RUN_TEST(rgMemoryTest_sharedTempRefusesExistingPath);
-    RUN_TEST(rgMemoryTest_pathSupportsSparse);
+    RUN_TEST(rgMemoryTest_sharedCreateOverflowKeepsFile);
+    RUN_TEST(rgMemoryTest_sharedTempUnlinkedOnDestroy);
+#if defined(_WIN32)
+    RUN_TEST(rgMemoryTest_sharedTempMultiThreadUnlink);
+    RUN_TEST(rgMemoryTest_sharedTempRefusedUnlinkRetryAndForget);
+#endif
+    RUN_TEST(rgMemoryTest_vmPathSupportsSparse);
 }

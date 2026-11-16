@@ -20,9 +20,10 @@
  *   - Multi-writer Put: give each writer thread its own arena. The
  *     arena's bump pointer is single-threaded, so writers must not
  *     share an arena -- but they can share the trie.
- *   - Lost CAS races leak the loser's allocated node + key bytes in
- *     the loser's arena (never reachable, just consumes high-water).
- *     Bounded by retry rate.
+ *   - A lost CAS race does not leak: the loser's node was never published,
+ *     so it is reused for the next empty slot of the same walk, or -- when
+ *     the winner turns out to hold the same key -- rolled back off the
+ *     loser's arena (it is that arena's latest allocation).
  *   - No deletion; values can be atomically overwritten by later Puts.
  *
  * The slot type punning -- treating uint64_t* as rgm_atomic_i64* -- is
@@ -99,20 +100,27 @@ int32_t rgHashTriePut(HashTrie* restrict _trie, Arena* restrict _arena,
     uint64_t        cur    = (uint64_t)rgm_atomic_load_i64(slot);
     uint32_t        round  = 0;
     const int       nocopy = (_trie->m_flags & RGM_HASHTRIE_FLAG_NOCOPY) != 0;
+    HashNode*       spare  = 0;  /* allocated, lost a CAS, never published. */
+    uint64_t        mark   = 0;  /* arena position before `spare` was allocated. */
 
     for (;;)
     {
         if (cur == 0)
         {
             /* Empty slot -- speculatively allocate a node and CAS it in.
-             * If we lose the race the node + key bytes stay in our arena
-             * but become unreachable; the algorithm tolerates this. */
-            HashNode* node = nocopy
-                ? rgm_hash_node_create_nocopy(_arena, hfull, _key, _keyLen, _value)
-                : rgm_hash_node_create(_arena, hfull, _key, _keyLen, _value);
+             * A node that lost an earlier CAS in this call was never
+             * published, so it is reused here instead of allocating again. */
+            HashNode* node = spare;
             if (node == 0)
             {
-                return RGM_ERROR_ERR_NO_MEMORY;
+                mark = rgArenaSave(_arena);
+                node = nocopy
+                    ? rgm_hash_node_create_nocopy(_arena, hfull, _key, _keyLen, _value)
+                    : rgm_hash_node_create(_arena, hfull, _key, _keyLen, _value);
+                if (node == 0)
+                {
+                    return RGM_ERROR_ERR_NO_MEMORY;
+                }
             }
             uint64_t desired = (uint64_t)(uintptr_t)node;
 
@@ -127,6 +135,7 @@ int32_t rgHashTriePut(HashTrie* restrict _trie, Arena* restrict _arena,
             {
                 return RGM_ERROR_OK;
             }
+            spare = node;
             cur = (uint64_t)prior;
             /* Fall through to the match-or-descend path with `cur`
              * already populated (no re-load needed). */
@@ -146,6 +155,13 @@ int32_t rgHashTriePut(HashTrie* restrict _trie, Arena* restrict _arena,
              * readers see either the old or new value, never a torn
              * read (m_value is 64-bit aligned). */
             rgm_atomic_store_i64((rgm_atomic_i64*)&n->m_value, (int64_t)_value);
+            if (spare != 0)
+            {
+                /* A racing writer published this key first: hand the unpublished
+                 * node (the arena's latest allocation -- single writer per arena)
+                 * back, padding included. */
+                rgArenaRestore(_arena, mark);
+            }
             return RGM_ERROR_OK;
         }
 
@@ -227,15 +243,22 @@ int32_t rgHashTriePutU64(HashTrie* restrict _trie, Arena* restrict _arena,
     rgm_atomic_i64* slot  = (rgm_atomic_i64*)RGM_HASH_TRIE_ROOT(_trie, hfull);
     uint64_t        cur   = (uint64_t)rgm_atomic_load_i64(slot);
     uint32_t        round = 0;
+    HashNode*       spare = 0;  /* lost-CAS node, reused / rolled back (see rgHashTriePut). */
+    uint64_t        mark  = 0;
 
     for (;;)
     {
         if (cur == 0)
         {
-            HashNode* node = rgm_hash_node_create(_arena, hfull, &_key, sizeof(_key), _value);
+            HashNode* node = spare;
             if (node == 0)
             {
-                return RGM_ERROR_ERR_NO_MEMORY;
+                mark = rgArenaSave(_arena);
+                node = rgm_hash_node_create(_arena, hfull, &_key, sizeof(_key), _value);
+                if (node == 0)
+                {
+                    return RGM_ERROR_ERR_NO_MEMORY;
+                }
             }
             uint64_t desired = (uint64_t)(uintptr_t)node;
 
@@ -245,6 +268,7 @@ int32_t rgHashTriePutU64(HashTrie* restrict _trie, Arena* restrict _arena,
             {
                 return RGM_ERROR_OK;
             }
+            spare = node;
             cur = (uint64_t)prior;
         }
 
@@ -254,6 +278,10 @@ int32_t rgHashTriePutU64(HashTrie* restrict _trie, Arena* restrict _arena,
          && rgm_hash_load_u64(rgm_hash_node_key(n)) == _key)
         {
             rgm_atomic_store_i64((rgm_atomic_i64*)&n->m_value, (int64_t)_value);
+            if (spare != 0)
+            {
+                rgArenaRestore(_arena, mark);
+            }
             return RGM_ERROR_OK;
         }
 
@@ -476,6 +504,19 @@ int32_t rgHashTrieGetBatchU64(HashTrie* restrict _trie,
     {
         RGM_FAIL("rgHashTrieGetBatchU64: unsupported on a NOCOPY trie");
         return RGM_ERROR_ERR_INVALID;
+    }
+
+    /* Reuse the scalar acquire loads without setting up a mostly empty 32-lane pipeline. */
+    if (_count <= 4u)
+    {
+        int32_t hits = 0;
+        for (uint32_t i = 0; i < _count; ++i)
+        {
+            int found = rgHashTrieGetU64(_trie, _keys[i], &_outValues[i]) == RGM_ERROR_OK;
+            hits += found;
+            if (_outFound) _outFound[i] = found;
+        }
+        return hits;
     }
 
     /* 64-bit accumulator: _count is u32, so > 2^31 hits would overflow int32 (negative return

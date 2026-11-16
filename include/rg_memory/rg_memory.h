@@ -41,10 +41,11 @@ extern "C" {
      * Arena is treated as uninitialised and every API call on it is a safe
      * no-op (Alloc returns 0, queries return 0, Destroy does nothing).
      *
-     * Each live Arena owns a VM reservation; do not copy or memcpy a live
+     * Each live Arena owns one or more VM reservations; do not copy or memcpy a live
      * Arena struct -- both copies would refer to the same reservation and
      * double-destroy would corrupt the address space. Move ownership by
-     * destroying the source after copying the bytes.
+     * zeroing the source after copying the bytes (do not Destroy the source,
+     * which would release the destination's reservation too).
      *
      * Treat the fields as private to the implementation; do not read or
      * mutate them directly.
@@ -59,6 +60,9 @@ extern "C" {
     typedef struct RG_MEMORY_CACHE_ALIGN Arena
     {
         uint8_t*    m_base;      /* 0 marks the Arena as uninitialised. */
+                                 /* GROWABLE: these first four fields describe */
+                                 /* ONLY the current block. Use the public */
+                                 /* Used/Capacity/Committed queries for totals. */
         uint64_t    m_reserved;  /* total reserved bytes (page-aligned for  */
                                  /* anonymous arenas; rgArenaOpenShared     */
                                  /* stores the exact FILE size, unrounded). */
@@ -66,11 +70,20 @@ extern "C" {
                                  /* (page-aligned; grows lazily).          */
         uint64_t    m_pos;       /* offset of next byte to allocate.       */
         uint32_t    m_backing;   /* 0 = anonymous VM (default), 1 = file / */
-                                 /* shared-memory mapping. Selects the     */
-                                 /* teardown path.                         */
+                                 /* shared-memory mapping, 2 = Windows     */
+                                 /* eager-commit large pages (anonymous,   */
+                                 /* never partially decommitted). Selects  */
+                                 /* the teardown / decommit path. 3 =      */
+                                 /* pointer-stable growable block chain.   */
+        uint32_t    m_readOnly;  /* 1 = read-only file view               */
+                                 /* (rgArenaOpenShared _readOnly != 0):    */
+                                 /* every allocation fails (returns 0).    */
+                                 /* Fills the padding before m_file: the   */
+                                 /* struct size is unchanged.              */
         uint64_t    m_file;      /* Windows, writable file-backed arenas:  */
                                  /* the file HANDLE, kept so rgArenaFlush  */
-                                 /* can FlushFileBuffers. 0 otherwise.     */
+                                 /* can FlushFileBuffers. For backing 3,   */
+                                 /* private block-chain state; 0 otherwise. */
 
     } Arena;
 #if defined(_MSC_VER)
@@ -149,8 +162,10 @@ extern "C" {
      * no Destroy). A zero-initialised BloomFilter is inert: Add is a no-op,
      * Test returns 0, queries return 0.
      *
-     * Concurrent Add + Test is safe: Add uses release-ordered atomic OR per
-     * bit-set, Test uses acquire-ordered atomic loads per bit-read. The
+     * Concurrent Add + Test is safe: Add folds its k bits into per-word masks
+     * and issues one release-ordered atomic OR per touched word (skipped when
+     * an acquire load shows the bits already set); Test uses acquire-ordered
+     * atomic loads per bit-read. The Unsync Add variants are the exception. The
      * monotone bits-set-only invariant makes Bloom naturally lock-free; no
      * CAS retry, no ABA concerns. Clear is NOT concurrent-safe (it bulk-
      * zeroes); call it only when no other thread touches the filter.
@@ -230,7 +245,7 @@ extern "C" {
 #else
         uint32_t      m_root;                   /* offset of root node into arena (bytes), 0 = empty. */
 #endif
-
+        uint32_t      m_ownsSentinel;          /* Init reserved offset 0, or Open validated it; permits Save. */
     } HashMap;
 
     /* Concurrent hash trie -- the lock-free counterpart to HashMap, with
@@ -245,9 +260,10 @@ extern "C" {
      *   - Concurrent Get + Put            : safe (CAS-published nodes).
      *   - Concurrent Put + Put on a slot  : structurally safe -- one CAS wins,
      *                                       losers retry from the slot's new
-     *                                       value. Loser's allocated node and
-     *                                       key bytes stay in the arena (never
-     *                                       reachable, bounded by retry rate).
+     *                                       value. A loser's unpublished node
+     *                                       is reused for its next empty slot,
+     *                                       or rolled back off its arena when
+     *                                       the winner holds the same key.
      *   - Allocation                      : rgArenaAlloc is single-threaded by
      *                                       convention. Multi-writer Put is
      *                                       supported by giving each writer
@@ -294,7 +310,8 @@ extern "C" {
 
     /* Arena save point.
      *
-     * Plain offset into the arena's bump region. Pair rgArenaSave with
+     * Position in the arena's bump region (a logical byte position across
+     * blocks for GROWABLE arenas, not an offset from m_base). Pair rgArenaSave with
      * rgArenaRestore to implement scratch / temporary sub-lifetimes without
      * explicit per-allocation frees. Save / Restore pairs nest naturally
      * as long as the caller restores in LIFO order. The caller is
@@ -353,6 +370,29 @@ extern "C" {
      */
     #define RGM_ARENA_FLAG_HUGE_PAGES      (1u << 0)
 
+    /* Windows: prefer high addresses for lazy reservations, avoiding repeated scans of the populated low-address
+     * region when creating many large columns. Falls back to the default search if unavailable. No effect on POSIX
+     * or on a successful eager large-page allocation. Does not change commit, alignment or lifetime semantics. */
+    #define RGM_ARENA_FLAG_TOP_DOWN        (1u << 1)
+
+    /* Grow by adding independent anonymous VM blocks when the current block fills.
+     * _arenaSize is the INITIAL block size, not a total capacity limit. Existing
+     * allocations never move; each allocation is contiguous, even when larger than
+     * a normal block. Normal blocks double up to max(initial size, 64 MiB); a larger
+     * individual allocation gets its own sufficiently large block. Pages still
+     * commit lazily. HUGE_PAGES is ignored in this mode to retain lazy commitment.
+     *
+     * Clear/Restore keep blocks for reuse; Destroy releases every block. Save points
+     * and Used count allocated bytes plus alignment padding across active blocks,
+     * excluding unused block tails. They are logical positions, NOT offsets from
+     * m_base. Pop supports the usual LIFO allocation-size contract across blocks.
+     * Shrink/Keep trims commitment across blocks; offset-based DecommitRange/Front
+     * are unsupported and do nothing. File mapping/persistence and the offset-based
+     * HashMap are incompatible (HashMap Init/Open return ERR_INVALID). Pointer-based
+     * HashTrie, HashIndex and caller containers can use this mode unchanged.
+     * Single-writer/explicit synchronization rules are unchanged. */
+    #define RGM_ARENA_FLAG_GROWABLE        (1u << 2)
+
 /*--------------------------------------------------------------------------
  * Arena API
  *------------------------------------------------------------------------*/
@@ -367,6 +407,7 @@ extern "C" {
      * @param[in]  _arenaSize - Total size, in bytes, to reserve for the arena.
      * @returns 0 on success, or a negative error code on failure:
      *           -1 invalid argument (0 _arena, zero _arenaSize),
+     *           -2 _arenaSize so large its page round-up overflows,
      *           -3 OS rejected the reservation.
      *          On failure *_arena is left unchanged.
      */
@@ -414,28 +455,37 @@ extern "C" {
      * RG_HASH_* configuration). Files are not portable across architectures.
      *
      * @param[out] _arena     - Arena to initialise. Must be non-0.
-     * @param[in]  _path      - Filesystem path for the backing file.
+     * @param[in]  _path      - Filesystem path for the backing file. On Windows UTF-8 or ANSI (this and every
+     *                          other file-backed arena call): non-ASCII, well-formed UTF-8 is read as UTF-8, anything
+     *                          else in the ANSI code page, exactly as CreateFileA would.
      * @param[in]  _arenaSize - File / mapping size in bytes (page-rounded).
-     * @returns 0 on success, -1 invalid argument, -5 on file/mapping failure.
+     * @returns 0 on success, -1 invalid argument, -2 if the page round-up of
+     *          _arenaSize overflows (nothing is created or truncated), -5 on
+     *          file/mapping failure.
      */
     int32_t rgArenaCreateShared(Arena* _arena, const char* _path, uint64_t _arenaSize);
 
-    /* Like rgArenaCreateShared, but the backing file is a TEMPORARY that the OS
-     * removes automatically once the mapping is released -- on rgArenaDestroy
-     * (unmap) and, crucially, on process exit of ANY kind including a crash,
-     * kill or TerminateProcess. Windows opens it FILE_FLAG_DELETE_ON_CLOSE (the
-     * live view holds the file until unmap / process death, then it is deleted);
-     * POSIX unlink()s the path immediately after open (the inode lives on via
-     * the mapping and vanishes when it is released). The file therefore never
-     * leaks even if the process never runs its destructors. If the platform /
-     * filesystem cannot honour auto-delete the call fails with -5 rather than
-     * silently leaving a permanent file behind; use rgArenaCreateShared (and
-     * remove the file yourself) on such volumes.
+    /* Like rgArenaCreateShared, but the backing file is a TEMPORARY that is
+     * removed once the mapping is released. POSIX unlink()s the path
+     * immediately after open (the inode lives on via the mapping and vanishes
+     * when it is released), so the file never leaks, whatever way the process
+     * ends. Windows unlinks it in rgArenaDestroy, after the unmap; an unlink
+     * refused there (another process briefly holding the file) is retried by
+     * a best-effort sweep at normal exit. An arena still LIVE at exit cannot
+     * be unlinked (its view and handle still hold the file), so - like a
+     * crash, kill or TerminateProcess - that LEAKS the file: destroy temp
+     * arenas before exit, and sweep the scratch directory if leaks matter.
+     * Windows deliberately does NOT use FILE_FLAG_DELETE_ON_CLOSE:
+     * the OS drops dirty pages of such a file's writable mapping under memory
+     * pressure and they fault back as zeroes - silent data loss (see
+     * rgm_vm_map_file in rg_arena.c).
      *
      * _path must NOT already exist: the file is created exclusively (O_EXCL /
      * CREATE_NEW, owner-only permissions on POSIX), so a pre-planted file or
      * symlink at _path makes the call fail instead of truncating its target.
-     * Pick a unique name per arena.
+     * Pick a unique name per arena. On Windows a leftover of the same name
+     * that nothing maps or holds any more (a temp leaked by a hard kill) is
+     * deleted first; a file still in use makes the call fail.
      *
      * Use this for scratch / spill files that must not outlive the process;
      * use rgArenaCreateShared for files meant to persist (e.g. on-disk maps).
@@ -443,7 +493,8 @@ extern "C" {
      * @param[out] _arena     - Arena to initialise. Must be non-0.
      * @param[in]  _path      - Filesystem path for the backing temp file.
      * @param[in]  _arenaSize - File / mapping size in bytes (page-rounded).
-     * @returns 0 on success, -1 invalid argument, -5 on file/mapping failure.
+     * @returns 0 on success, -1 invalid argument, -2 if the page round-up of
+     *          _arenaSize overflows, -5 on file/mapping failure.
      */
     int32_t rgArenaCreateSharedTemp(Arena* _arena, const char* _path, uint64_t _arenaSize);
 
@@ -452,8 +503,17 @@ extern "C" {
      * Maps the whole file at its current size. The arena initially reports
      * itself as fully used (m_pos == reserved); rgHashMapOpen rewinds m_pos
      * to the persisted high-water mark so the reopened map can still be
-     * appended to. For a read-only consumer pass _readOnly != 0 (writes to
-     * the mapping then fault).
+     * appended to. For a read-only consumer pass _readOnly != 0: the arena
+     * then refuses every allocation (rgArenaAlloc / rgArenaAllocAligned /
+     * rgArenaAllocFast return 0, so e.g. a HashMap Put of a new key fails
+     * cleanly), but a direct write through m_base or a pointer obtained
+     * from the mapping still faults.
+     *
+     * A path still queued in the Windows temp-file registry for an exit
+     * retry (an rgArenaCreateSharedTemp file whose unlink was refused) is
+     * dropped from it when the same path is created / opened here or by
+     * rgArenaCreateShared, so the exit sweep never deletes a file that is
+     * now meant to persist.
      *
      * @param[out] _arena    - Arena to initialise. Must be non-0.
      * @param[in]  _path     - Path to a file previously created shared.
@@ -497,6 +557,7 @@ extern "C" {
      * @returns 1 supported, 0 not supported, -1 undetermined (caller decides;
      *          treating -1 as supported preserves the lazy-reserve behaviour).
      *          On Linux the filesystem type is checked (FAT / exFAT / HFS
+     *          report 0), on macOS the filesystem name (hfs / msdos / exfat
      *          report 0); on other POSIX systems the answer is -1.
      */
     int32_t rgVmPathSupportsSparse(const char* _path);
@@ -526,7 +587,8 @@ extern "C" {
      * @param[in] _arena - Arena to allocate from.
      * @param[in] _size  - Number of bytes to allocate.
      * @returns Pointer to the allocated block, or 0 when the arena is
-     *          exhausted, _arena is 0 or uninitialised, or _size is zero.
+     *          exhausted, _arena is 0 or uninitialised, _arena is a read-only
+     *          file view (rgArenaOpenShared _readOnly != 0), or _size is zero.
      */
     void* rgArenaAlloc(Arena* _arena, uint64_t _size);
 
@@ -538,7 +600,7 @@ extern "C" {
      *                          two, or 0 for the default. Values below 8 are
      *                          raised to 8.
      * @returns Pointer to the allocated block, or 0 on failure (including a
-     *          non-power-of-two _alignment).
+     *          non-power-of-two _alignment and a read-only arena).
      */
     void* rgArenaAllocAligned(Arena* _arena, uint64_t _size, uint64_t _alignment);
 
@@ -564,7 +626,7 @@ extern "C" {
      */
     static inline void* rgArenaAllocFast(Arena* _arena, uint64_t _size)
     {
-        if (_arena != 0 && _arena->m_base != 0 && _size != 0)
+        if (_arena != 0 && _arena->m_base != 0 && _size != 0 && _arena->m_readOnly == 0)
         {
             /* Mirror rgArenaAlloc exactly: pad from base+pos (not pos alone) so
              * the result is byte-identical regardless of the base's alignment. */
@@ -572,7 +634,7 @@ extern "C" {
             uint64_t  pad      = (uint64_t)(((uintptr_t)0 - target) & (uintptr_t)15u);
             uint64_t  user_off = _arena->m_pos + pad;
             uint64_t  new_pos  = user_off + _size;
-            if (new_pos >= user_off && new_pos <= _arena->m_committed)
+            if (user_off >= _arena->m_pos && new_pos >= user_off && new_pos <= _arena->m_committed)
             {
                 _arena->m_pos = new_pos;
                 return _arena->m_base + user_off;
@@ -654,6 +716,12 @@ extern "C" {
      */
     uint64_t rgArenaCapacity(Arena* _arena);
 
+    /* Total committed bytes across all retained blocks (0 for an inert arena). */
+    uint64_t rgArenaCommitted(Arena* _arena);
+
+    /* Nonzero only for a live arena created with RGM_ARENA_FLAG_GROWABLE. */
+    int32_t rgArenaIsGrowable(const Arena* _arena);
+
     /* Decommit pages above the current high-water mark, returning their
      * physical backing to the OS while keeping the VM reservation intact.
      *
@@ -717,6 +785,13 @@ extern "C" {
      *                          this (page-aligned down) are decommitted.
      */
     void rgArenaDecommitFront(Arena* _arena, uint64_t _upToOffset);
+
+    /* Decommit only whole pages inside a consumed [begin,end) range, below the current allocation position.
+     * Returns the released byte count, or zero for an invalid range, unsupported backing or OS failure.
+     * Leaves base, position and commitment high-water unchanged: subsequent APPENDS remain valid, but never
+     * read the discarded range or rewind/clear/reuse this arena. Destroy is always valid. Requires exclusive
+     * access to the arena's allocation state and no readers of the discarded pages. Anonymous normal pages only. */
+    uint64_t rgArenaDecommitRange(Arena* _arena, uint64_t _beginOffset, uint64_t _endOffset);
 
 /*--------------------------------------------------------------------------
  * FreeList API
@@ -784,7 +859,7 @@ extern "C" {
      * rgFreeListBufferSize to compute that requirement up front.
      *
      * _buffer must be 16-byte aligned so block N inherits the alignment for
-     * every N. Misaligned buffers trigger an assertion in debug builds.
+     * every N. A misaligned buffer is rejected with -1.
      *
      * @param[in]  _buffer     - Caller-owned, 16-byte-aligned memory.
      * @param[in]  _bufferSize - Size of _buffer, in bytes.
@@ -792,7 +867,8 @@ extern "C" {
      * @param[in]  _blockSize  - Block size, in bytes.
      * @param[in]  _maxBlocks  - Maximum number of blocks in the list.
      * @returns 0 on success, or a negative error code on failure:
-     *           -1 invalid argument (0 _buffer, 0 _list, zero _maxBlocks),
+     *           -1 invalid argument (0 _buffer, 0 _list, zero _maxBlocks,
+     *              _buffer not 16-byte aligned),
      *           -2 size overflow,
      *           -4 _bufferSize is smaller than the effective layout requires.
      *          On failure *_list is left unchanged.
@@ -953,7 +1029,7 @@ extern "C" {
      * rgDenseListBufferSize to compute that requirement up front.
      *
      * _buffer must be 16-byte aligned so block N inherits the alignment
-     * for every N. Misaligned buffers trigger an assertion in debug builds.
+     * for every N. A misaligned buffer is rejected with -1.
      *
      * @param[in]  _buffer     - Caller-owned, 16-byte-aligned memory.
      * @param[in]  _bufferSize - Size of _buffer, in bytes.
@@ -961,7 +1037,8 @@ extern "C" {
      * @param[in]  _blockSize  - Block size, in bytes.
      * @param[in]  _maxBlocks  - Maximum number of blocks in the list.
      * @returns 0 on success, or a negative error code on failure:
-     *           -1 invalid argument (0 _buffer, 0 _list, zero _maxBlocks),
+     *           -1 invalid argument (0 _buffer, 0 _list, zero _maxBlocks,
+     *              _buffer not 16-byte aligned),
      *           -2 size overflow,
      *           -4 _bufferSize is smaller than the effective layout requires.
      *          On failure *_list is left unchanged.
@@ -1154,8 +1231,9 @@ extern "C" {
      * @param[in]  _arena - Live arena that nodes and keys will be allocated
      *                      from. The arena must remain live for the
      *                      lifetime of the HashMap.
-     * @returns 0 on success, -1 if _map is 0 or _arena is not live.
-     *          On failure *_map is left unchanged.
+     * @returns 0 on success, -1 if _map is 0 or _arena is not live, -3 if
+     *          the arena has no room for the offset-0 sentinel line (fresh
+     *          arena only). On failure *_map is left unchanged.
      */
     int32_t rgHashMapInit(HashMap* _map, Arena* _arena);
 
@@ -1177,8 +1255,11 @@ extern "C" {
      * @param[in] _map     - Live HashMap (rgHashMapInit'd).
      * @param[in] _key     - Pointer to key bytes.
      * @param[in] _keyLen  - Length of _key, in bytes. May be zero.
-     * @returns Pointer to the value slot, or 0 on bad arguments or if
-     *          the arena is exhausted (the key was not inserted).
+     * @returns Pointer to the value slot, or 0 on bad arguments, if the
+     *          arena is exhausted (the key was not inserted), or if the host
+     *          arena is read-only (rgArenaOpenShared(_readOnly != 0)) --
+     *          even for an existing key, since the caller would write
+     *          through the pointer. Use rgHashMapGet on a read-only map.
      */
     uint64_t* rgHashMapPut(HashMap* _map, const void* _key, uint64_t _keyLen);
 
@@ -1191,7 +1272,7 @@ extern "C" {
      *          arguments or key-not-found. The pointer is an absolute
      *          pointer into the host arena and stays valid until the arena
      *          is cleared or destroyed; the caller may read or overwrite
-     *          the value through it.
+     *          the value through it (read only, on a read-only arena).
      */
     uint64_t* rgHashMapGet(HashMap* _map, const void* _key, uint64_t _keyLen);
 
@@ -1201,7 +1282,8 @@ extern "C" {
      * computed inline (no function call, no length dispatch) and the key
      * match testing a single uint64 == instead of a byte loop. ~10-15%
      * faster than the generic Put on uint64-keyed workloads. Returns a
-     * pointer to the value slot (0 on failure); see rgHashMapPut.
+     * pointer to the value slot (0 on failure, including a read-only
+     * arena); see rgHashMapPut.
      */
     uint64_t* rgHashMapPutU64(HashMap* _map, uint64_t _key);
 
@@ -1242,7 +1324,8 @@ extern "C" {
      * mostly hit cache (~1.3-2x faster than the plain loop). Returns the first error
      * encountered (e.g. arena exhausted partway through), in which case
      * earlier entries are inserted and later ones are not. Returns OK
-     * when all _count entries were inserted.
+     * when all _count entries were inserted. Returns -1 (nothing inserted)
+     * on bad arguments or a read-only host arena.
      */
     int32_t rgHashMapPutBatchU64(HashMap* _map,
                                  const uint64_t* _keys, const uint64_t* _values,
@@ -1252,7 +1335,8 @@ extern "C" {
      * walks: up to 32 keys are walked concurrently, each lane is refilled
      * with the next key as soon as it finishes, and every lane prefetches
      * its next node, so many independent cache misses are in flight
-     * instead of one per serial Get. On hit, _outValues[i] is set
+     * instead of one per serial Get. Batches of at most four keys use
+     * direct lookups to avoid pipeline setup overhead. On hit, _outValues[i] is set
      * and _outFound[i] is set to 1; on miss, _outFound[i] is set to 0 and
      * _outValues[i] is left unchanged. _outFound may be 0 to skip the
      * per-key flag (callers can detect hits another way, e.g. by
@@ -1282,11 +1366,13 @@ extern "C" {
      * checkpoint), then rgArenaFlush / rgArenaDestroy to flush to disk.
      *
      * Requires the map to have been rgHashMapInit'd on a fresh, dedicated
-     * arena (so it owns the offset-0 sentinel). Works on any arena kind, but
+     * arena (so it owns the offset-0 sentinel), or reopened with rgHashMapOpen.
+     * Works on any arena kind, but
      * is only meaningful for a file-backed one.
      *
      * @param[in] _map - Live HashMap to checkpoint.
-     * @returns 0 on success, -1 if _map is not live, -3 if the arena had no
+     * @returns 0 on success, -1 if _map is not live, its arena is read-only
+     *          or it does not own the sentinel line, -3 if the arena had no
      *          room for the index copy.
      */
     int32_t rgHashMapSave(HashMap* _map);
@@ -1354,9 +1440,10 @@ extern "C" {
      * concurrent readers see old-or-new (never torn).
      *
      * Multiple Put threads racing on the same empty slot retry until one
-     * wins. Losers' speculatively-allocated nodes and key bytes stay in
-     * the loser's arena and become unreachable (no leak in the GC sense,
-     * but the arena's high-water mark advances).
+     * wins. A loser's speculatively-allocated node is reused for the next
+     * empty slot of its walk, or rolled back off the loser's arena (it is
+     * that arena's latest allocation) when the winner holds the same key,
+     * so a lost race never strands arena bytes.
      *
      * @param[in] _trie    - Trie to insert into. Must be non-0.
      * @param[in] _arena   - Live arena to allocate the new node from on
@@ -1532,8 +1619,8 @@ extern "C" {
  *
  * A bit-array-backed approximate set: Test returns "definitely not in set"
  * (0) or "possibly in set" (1). No deletion. Sized by bit count and hash
- * count (k); the library rounds the bit count up to the next power of two
- * for fast `h & mask` indexing.
+ * count (k); the library rounds the bit count up to a power-of-two number
+ * of 512-bit blocks (minimum one block) for fast `h & mask` indexing.
  *
  * Sizing guidance (n = expected items, p = target false-positive rate):
  *   bits / item   k       FP rate
@@ -1544,13 +1631,18 @@ extern "C" {
  *      12           8        0.31%
  *      16          11        0.05%
  *
+ * These are classic (unblocked) Bloom figures. The cache-line blocked
+ * layout used here has a somewhat higher realised FP rate at the same
+ * bits / item (block loads vary); budget ~30% more bits for the same rate.
+ *
  * Pick `bits = n * bits_per_item` and `k` from the table above. The
- * library rounds bits up to the next power of two, so the actual fill
- * ratio (and effective FP rate) is at most 2x better than requested.
+ * library rounds bits up to a power-of-two number of 512-bit blocks, so
+ * the actual fill ratio (and effective FP rate) is at most 2x better than
+ * requested (more for requests below 512 bits, the one-block minimum).
  *
  * Hashing: BLOCKED double-hashing (Kirsch & Mitzenmacher, 2006, on a
- * cache-line block). The byte-key Add / Test path computes (h1, h2) as the
- * two halves of one 128-bit wyhash multiply; h1 picks the 512-bit block,
+ * cache-line block). The byte-key Add / Test path derives (h1, h2) from
+ * the one final 128-bit wyhash multiply; h1 picks the 512-bit block,
  * and the k in-block bit positions are (h2.bits0-8 + i*(h2.bits32-40|1))
  * mod 512 for i in [0, k) - one cache line touched per Add / Test. Callers
  * with pre-hashed identifiers (UUIDs, content hashes) skip the hashing via
@@ -1586,7 +1678,7 @@ extern "C" {
      * @param[in]  _hashCount - Number of hash indices per Add / Test (k).
      * @returns 0 on success, or a negative error code:
      *           -1 invalid argument (0 _bf, 0 / uninit arena, zero
-     *              _bits, zero _hashCount),
+     *              _bits, zero _hashCount or _hashCount > 512),
      *           -2 size overflow,
      *           -3 arena exhausted.
      *          On failure *_bf is left unchanged.
@@ -1603,12 +1695,14 @@ extern "C" {
      * _buffer must be 64-byte (cache-line) aligned so each 512-bit block
      * occupies exactly one cache line -- this is what preserves the
      * one-line-per-Add/Test guarantee, and it also satisfies the natural
-     * alignment the atomic OR / load operations require. Misaligned
-     * buffers trigger an assertion in debug builds.
+     * alignment the atomic OR / load operations require. A misaligned
+     * buffer is rejected with -1.
      * _bufferSize must be at least rgBloomFilterBufferSize(_bits).
      *
      * @returns 0 on success, or a negative error code:
-     *           -1 invalid argument,
+     *           -1 invalid argument (0 _buffer, 0 _bf, zero _bits, zero
+     *              _hashCount or _hashCount > 512, _buffer not 64-byte
+     *              aligned),
      *           -2 size overflow,
      *           -4 _bufferSize is too small.
      */
@@ -1616,7 +1710,9 @@ extern "C" {
                                           BloomFilter* _bf,
                                           uint64_t _bits, uint32_t _hashCount);
 
-    /* Add (byte-key). Computes wyhash + derived h2, sets k bits.
+    /* Add (byte-key). One wyhash pass: h1 is the wyhash digest and h2 comes
+     * from the high half of the same final 64x64->128 multiply (no second
+     * hash pass); sets k bits.
      * No-op on a 0 / uninitialised filter, or when _key is 0 with a
      * non-zero _keyLen. A zero-length key is valid: it hashes as the
      * empty input and occupies its own k bits like any other key. */
@@ -1663,7 +1759,9 @@ extern "C" {
 
     /* Number of bits currently set (population count). Useful for
      * estimating the realised false-positive rate: with `s` bits set
-     * out of `m`, the FP rate of a Test is approximately (s/m)^k. */
+     * out of `m`, the FP rate of a Test is approximately (s/m)^k.
+     * Safe during synchronized Adds; the count is an approximate snapshot
+     * when inserts are in progress. Clear and Unsync Adds require exclusion. */
     uint64_t rgBloomFilterPopCount(BloomFilter* _bf);
 
 #ifdef __cplusplus

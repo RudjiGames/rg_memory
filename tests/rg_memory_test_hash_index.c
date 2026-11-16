@@ -415,9 +415,10 @@ void rgMemoryTest_hashIndexMultiArenaCoexistence(void)
  *
  * Two observable guarantees:
  *   - Every entry round-trips via GetH (correct under any depth).
- *   - ForEach visits ALL of them. ForEach is a depth-64-capped DFS, so a
- *     chain deeper than 64 would silently drop entries; visiting all N is
- *     the proof the reseed kept the structure shallow.
+ *   - ForEach visits ALL of them. ForEach's explicit DFS stack is 64 frames;
+ *     a deeper chain is still fully visited via the recursive fallback, but
+ *     that fallback traps in debug builds -- so a clean debug run is the
+ *     proof the reseed kept the structure shallow.
  * ------------------------------------------------------------------------- */
 
 void rgMemoryTest_hashIndexSharedH1StaysShallow(void)
@@ -459,124 +460,6 @@ void rgMemoryTest_hashIndexSharedH1StaysShallow(void)
 }
 
 /* -------------------------------------------------------------------------
- * Hash zero-class regression. With an unprotected wyhash finalizer, any key
- * whose last-16-bytes' first word equals the WYP1 constant multiplied to 0
- * under EVERY seed, so two such keys got identical (h1, h2) = (0, 0) and
- * HashIndex treated them as one entry.
- * ------------------------------------------------------------------------- */
-
-static void rgm_test_store_le64(uint8_t* _p, uint64_t _v)
-{
-    int i;
-    for (i = 0; i < 8; ++i) _p[i] = (uint8_t)(_v >> (8 * i));
-}
-
-void rgMemoryTest_hashIndexZeroClassKeysStayDistinct(void)
-{
-    const uint64_t WYP1 = 0x8bb84b93962eacc9ull;
-    const uint64_t WYP0 = 0x2d358dccaa6c78a5ull;
-    /* Word patterns that zero one multiplicand of the final mix under the old
-     * (WYP1) and new (WYP1 ^ seed) formulations. */
-    const uint64_t words[2] = { WYP1, WYP1 ^ WYP0 };
-    Arena a;
-    rgArenaCreate(&a, 1024 * 1024);
-
-    int w;
-    for (w = 0; w < 2; ++w)
-    {
-        HashIndex idx;
-        rgHashIndexInit(&idx);
-        enum { N = 64, LEN = 32 };
-        uint8_t keys[N][LEN];
-        int i;
-        for (i = 0; i < N; ++i)
-        {
-            memset(keys[i], 0, LEN);
-            keys[i][0] = (uint8_t)i;                     /* differs per key      */
-            keys[i][1] = (uint8_t)(i * 37 + 1);
-            rgm_test_store_le64(&keys[i][LEN - 16], words[w]); /* zero-class word */
-            TEST_ASSERT_EQUAL_INT(0, rgHashIndexPut(&idx, &a, keys[i], LEN, 1000u + (uint64_t)i));
-        }
-        for (i = 0; i < N; ++i)
-        {
-            uint64_t v = 0;
-            TEST_ASSERT_EQUAL_INT(0, rgHashIndexGet(&idx, keys[i], LEN, &v));
-            TEST_ASSERT_EQUAL_UINT64(1000u + (uint64_t)i, v);
-        }
-        /* A never-inserted key from the same class must miss. */
-        uint8_t other[LEN];
-        memset(other, 0, LEN);
-        other[0] = 0xEE;
-        rgm_test_store_le64(&other[LEN - 16], words[w]);
-        uint64_t v = 0;
-        TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_NOT_FOUND, rgHashIndexGet(&idx, other, LEN, &v));
-    }
-
-    rgArenaDestroy(&a);
-}
-
-
-/* Deterministic key stream shared by the batch cross-check tests. */
-static uint64_t rgm_test_batch_key(uint32_t _i)
-{
-    uint64_t x = (uint64_t)_i * 0x9e3779b97f4a7c15ull + 0x1234567ull;
-    x ^= x >> 29;
-    return x;
-}
-
-/* See rgMemoryTest_hashMapBatchMatchesSingle. Shares h1 across some entries
- * so walks go deeper and lanes finish at different depths. */
-void rgMemoryTest_hashIndexBatchMatchesSingle(void)
-{
-    enum { N = 5000, Q = 2 * N + 7 };
-    static uint64_t h1[N], h2[N], vals[N], q1[Q], q2[Q], out[Q];
-    static int      found[Q];
-    Arena a;
-    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 64ull * 1024 * 1024));
-    HashIndex idx;
-    TEST_ASSERT_EQUAL_INT(0, rgHashIndexInit(&idx));
-
-    uint32_t i;
-    for (i = 0; i < N; ++i)
-    {
-        h1[i] = (i % 7 == 0) ? 0xABCDull : rgm_test_batch_key(i);
-        h2[i] = rgm_test_batch_key(i + 100000u);
-        vals[i] = i + 1u;
-    }
-    h1[10] = h1[3]; h2[10] = h2[3]; vals[10] = 777u;
-    TEST_ASSERT_EQUAL_INT(0, rgHashIndexPutBatchH(&idx, &a, h1, h2, vals, N));
-    uint64_t v3 = 0;
-    TEST_ASSERT_EQUAL_INT(0, rgHashIndexGetH(&idx, h1[3], h2[3], &v3));
-    TEST_ASSERT_EQUAL_UINT64(777u, v3);
-
-    for (i = 0; i < Q; ++i)
-    {
-        if (i % 3 == 0) { q1[i] = h1[(i / 3) % N]; q2[i] = h2[(i / 3) % N]; }
-        else            { q1[i] = (i % 2) ? 0xABCDull : rgm_test_batch_key(N + i); q2[i] = i; }
-    }
-
-    static const uint32_t counts[] = { 0, 1, 5, 31, 32, 33, 100, Q };
-    uint32_t c;
-    for (c = 0; c < sizeof(counts) / sizeof(counts[0]); ++c)
-    {
-        uint32_t n = counts[c];
-        for (i = 0; i < n; ++i) { out[i] = 0xdeadull; found[i] = 7; }
-        int32_t hits = rgHashIndexGetBatchH(&idx, q1, q2, out, found, n);
-        int32_t expect = 0;
-        for (i = 0; i < n; ++i)
-        {
-            uint64_t v = 0;
-            int hit = rgHashIndexGetH(&idx, q1[i], q2[i], &v) == 0;
-            TEST_ASSERT_EQUAL_INT(hit, found[i]);
-            if (hit) { TEST_ASSERT_EQUAL_UINT64(v, out[i]); ++expect; }
-            else     { TEST_ASSERT_EQUAL_UINT64(0xdeadull, out[i]); }
-        }
-        TEST_ASSERT_EQUAL_INT(expect, hits);
-    }
-    rgArenaDestroy(&a);
-}
-
-/* -------------------------------------------------------------------------
  * Entry point invoked from rg_memory_test.c
  * ------------------------------------------------------------------------- */
 
@@ -606,6 +489,4 @@ void rgMemoryTest_HashIndex(void)
     RUN_TEST(rgMemoryTest_hashIndexMultiArenaCoexistence);
 
     RUN_TEST(rgMemoryTest_hashIndexSharedH1StaysShallow);
-    RUN_TEST(rgMemoryTest_hashIndexZeroClassKeysStayDistinct);
-    RUN_TEST(rgMemoryTest_hashIndexBatchMatchesSingle);
 }

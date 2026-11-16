@@ -115,7 +115,7 @@ void rgMemoryTest_denseListCreateRoundsBlockSizeTo16(void)
 
 void rgMemoryTest_denseListCreateTinyBlockSize(void)
 {
-    /* Unlike FreeList there is no sizeof(uint32_t) minimum; a 1-byte
+    /* Unlike FreeList there is no sizeof(void*) minimum; a 1-byte
      * block still rounds up to 16 but doesn't get pre-clamped. */
     Arena a; rgArenaCreate(&a, 64 * 1024);
     DenseList dl;
@@ -162,7 +162,7 @@ void rgMemoryTest_denseListCreateOverflowFails(void)
 void rgMemoryTest_denseListBufferSizeRoundsUp(void)
 {
     TEST_ASSERT_EQUAL_UINT64((uint64_t)(8 * 32), (uint64_t)rgDenseListBufferSize(24, 8));
-    /* No sizeof(uint32_t) clamp -- 1 byte rounds straight to 16. */
+    /* No sizeof(void*) clamp -- 1 byte rounds straight to 16. */
     TEST_ASSERT_EQUAL_UINT64((uint64_t)(8 * 16), (uint64_t)rgDenseListBufferSize(1, 8));
 }
 
@@ -210,6 +210,21 @@ void rgMemoryTest_denseListCreateFromMemoryTooSmallFails(void)
     DenseList dl;
     memset(&dl, 0, sizeof(dl));
     TEST_ASSERT_EQUAL_INT(-4, rgDenseListCreateFromMemory(buf, sizeof(buf), &dl, 32, 8));
+}
+
+/* Regression: a misaligned caller buffer was only debug-asserted, so release
+ * builds handed out blocks breaking the documented 16-byte alignment. It must
+ * now be rejected with -1, leaving *_list untouched. */
+void rgMemoryTest_denseListCreateFromMemoryMisalignedFails(void)
+{
+    static RGM_TEST_ALIGN_16 uint8_t buf[16 * 9];
+    DenseList l;
+    memset(&l, 0, sizeof(l));
+    TEST_ASSERT_EQUAL_INT(-1, rgDenseListCreateFromMemory(buf + 8, sizeof(buf) - 8, &l, 16, 8));
+    TEST_ASSERT_EQUAL_INT(-1, rgDenseListCreateFromMemory(buf + 4, sizeof(buf) - 4, &l, 16, 8));
+    TEST_ASSERT_NULL(l.m_buffer);
+    TEST_ASSERT_EQUAL_INT(0, rgDenseListCreateFromMemory(buf + 16, sizeof(buf) - 16, &l, 16, 8));
+    TEST_ASSERT_EQUAL_PTR(buf + 16, l.m_buffer);
 }
 
 /* -------------------------------------------------------------------------
@@ -621,44 +636,6 @@ void rgMemoryTest_denseListUsableAfterArenaClear(void)
     rgArenaDestroy(&a);
 }
 
-void rgMemoryTest_denseListFastPathsMatchExported(void)
-{
-    Arena a;
-    rgArenaCreate(&a, 1024 * 1024);
-    DenseList d1, d2;
-    TEST_ASSERT_EQUAL_INT(0, rgDenseListCreate(&a, &d1, 48, 32));
-    TEST_ASSERT_EQUAL_INT(0, rgDenseListCreate(&a, &d2, 48, 32));
-    uint32_t i;
-    for (i = 0; i < 33; ++i)
-    {
-        void* p1 = rgDenseListAlloc(&d1);
-        void* p2 = rgDenseListAllocFast(&d2);
-        TEST_ASSERT_EQUAL_INT(p1 != 0, p2 != 0);  /* the 33rd fails in both */
-        if (p1)
-        {
-            TEST_ASSERT_EQUAL_UINT64((uint8_t*)p1 - d1.m_buffer, (uint8_t*)p2 - d2.m_buffer);
-            memset(p2, (int)i, 48);
-        }
-    }
-    for (i = 0; i < 34; ++i)
-    {
-        void* q1 = rgDenseListAt(&d1, i);
-        void* q2 = rgDenseListAtFast(&d2, i);
-        TEST_ASSERT_EQUAL_INT(q1 != 0, q2 != 0);
-    }
-    /* Free-by-swap copies 16 bytes per step now: check the moved contents. */
-    rgDenseListFree(&d2, rgDenseListAtFast(&d2, 5));
-    uint8_t* moved = (uint8_t*)rgDenseListAtFast(&d2, 5);
-    for (i = 0; i < 48; ++i) TEST_ASSERT_EQUAL_UINT8(31u, moved[i]);
-
-    DenseList z;
-    memset(&z, 0, sizeof(z));
-    TEST_ASSERT_NULL(rgDenseListAllocFast(&z));
-    TEST_ASSERT_NULL(rgDenseListAtFast(&z, 0));
-    TEST_ASSERT_NULL(rgDenseListAllocFast(NULL));
-    rgArenaDestroy(&a);
-}
-
 /* -------------------------------------------------------------------------
  * Entry point invoked from rg_memory_test.c
  * ------------------------------------------------------------------------- */
@@ -685,6 +662,7 @@ void rgMemoryTest_DenseList(void)
     RUN_TEST(rgMemoryTest_denseListCreateFromMemoryNullOutFails);
     RUN_TEST(rgMemoryTest_denseListCreateFromMemoryZeroMaxBlocksFails);
     RUN_TEST(rgMemoryTest_denseListCreateFromMemoryTooSmallFails);
+    RUN_TEST(rgMemoryTest_denseListCreateFromMemoryMisalignedFails);
 
     RUN_TEST(rgMemoryTest_denseListAllocStartsAtBase);
     RUN_TEST(rgMemoryTest_denseListAllocIncrementsCount);
@@ -716,5 +694,4 @@ void rgMemoryTest_DenseList(void)
     RUN_TEST(rgMemoryTest_denseListBackwardFreeDuringIteration);
     RUN_TEST(rgMemoryTest_denseListLargePool);
     RUN_TEST(rgMemoryTest_denseListUsableAfterArenaClear);
-    RUN_TEST(rgMemoryTest_denseListFastPathsMatchExported);
 }

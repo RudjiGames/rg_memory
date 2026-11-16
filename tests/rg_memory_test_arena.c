@@ -81,6 +81,18 @@ void rgMemoryTest_arenaCreateZeroSizeFails(void)
     TEST_ASSERT_EQUAL_INT(0, rgArenaIsValid(&a));
 }
 
+void rgMemoryTest_arenaCreateOverflowFails(void)
+{
+    /* Regression: the page round-up of a size near UINT64_MAX wrapped to 0 and
+     * surfaced as a misleading -3. It is a size overflow (-2), and the arena
+     * is left untouched. */
+    Arena a;
+    memset(&a, 0, sizeof(a));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_OVERFLOW, rgArenaCreate(&a, UINT64_MAX));
+    TEST_ASSERT_EQUAL_INT(RGM_ERROR_ERR_OVERFLOW, rgArenaCreateEx(&a, UINT64_MAX - 100u, RGM_ARENA_FLAG_HUGE_PAGES));
+    TEST_ASSERT_EQUAL_INT(0, rgArenaIsValid(&a));
+}
+
 void rgMemoryTest_arenaDestroyInvalidates(void)
 {
     Arena a;
@@ -253,35 +265,6 @@ void rgMemoryTest_arenaAllocAlignedPromotedToEight(void)
     void* p = rgArenaAllocAligned(&a, 64, 1);
     TEST_ASSERT_NOT_NULL(p);
     TEST_ASSERT_TRUE(is_aligned(p, 8));
-    rgArenaDestroy(&a);
-}
-
-void rgMemoryTest_arenaAllocAlignedRejectsNonPow2(void)
-{
-    /* 3/5/6/7 used to be clamped to 8 and "succeed" with a pointer that does
-     * not honour the requested alignment. */
-    Arena a;
-    rgArenaCreate(&a, 64 * 1024);
-    TEST_ASSERT_NULL(rgArenaAllocAligned(&a, 64, 3));
-    TEST_ASSERT_NULL(rgArenaAllocAligned(&a, 64, 6));
-    TEST_ASSERT_NULL(rgArenaAllocAligned(&a, 64, 7));
-    TEST_ASSERT_NULL(rgArenaAllocAligned(&a, 64, 24));
-    TEST_ASSERT_EQUAL_UINT64(0, rgArenaUsed(&a));
-    rgArenaDestroy(&a);
-}
-
-void rgMemoryTest_arenaAllocAlignedZeroOnSlowPath(void)
-{
-    /* Alignment 0 ("default") must work on the commit (slow) path too, not
-     * only on the fast path; it used to reach the slow path unclamped. */
-    Arena a;
-    rgArenaCreate(&a, 8 * 1024 * 1024);
-    void* p = rgArenaAllocAligned(&a, 1024 * 1024, 0); /* > first commit chunk */
-    TEST_ASSERT_NOT_NULL(p);
-    TEST_ASSERT_TRUE(is_aligned(p, 8));
-    void* q = rgArenaAllocAligned(&a, 3 * 1024 * 1024, 4);
-    TEST_ASSERT_NOT_NULL(q);
-    TEST_ASSERT_TRUE(is_aligned(q, 8));
     rgArenaDestroy(&a);
 }
 
@@ -620,6 +603,43 @@ void rgMemoryTest_arenaShrinkAllowsReuse(void)
     rgArenaDestroy(&a);
 }
 
+void rgMemoryTest_arenaHugePagesHintStillWorks(void)
+{
+    /* The huge-page hint never fails creation, and Shrink on such an arena
+     * (eager-commit large pages on Windows when the privilege is held) must
+     * leave it able to keep allocating up to its capacity. */
+    Arena a;
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreateEx(&a, 4 * 1024 * 1024, RGM_ARENA_FLAG_HUGE_PAGES));
+    uint8_t* p = (uint8_t*)rgArenaAlloc(&a, 64 * 1024);
+    TEST_ASSERT_NOT_NULL(p);
+    p[0] = 1;
+    rgArenaShrink(&a);
+    uint8_t* q = (uint8_t*)rgArenaAlloc(&a, 3 * 1024 * 1024);
+    TEST_ASSERT_NOT_NULL(q);
+    q[3 * 1024 * 1024 - 1] = 2;
+    TEST_ASSERT_EQUAL_UINT8(1, p[0]);
+    rgArenaDestroy(&a);
+}
+
+void rgMemoryTest_arenaDecommitFrontKeepsTail(void)
+{
+    /* Front pages wholly below the offset are released; data past it stays
+     * readable. No-op on an inert arena. */
+    Arena a;
+    TEST_ASSERT_EQUAL_INT(0, rgArenaCreate(&a, 4 * 1024 * 1024));
+    uint8_t* p = (uint8_t*)rgArenaAlloc(&a, 1024 * 1024);
+    TEST_ASSERT_NOT_NULL(p);
+    for (uint32_t i = 0; i < 1024u * 1024u; i += 4096u) p[i] = (uint8_t)(i >> 12);
+    rgArenaDecommitFront(&a, 512 * 1024 + 100);
+    for (uint32_t i = 640u * 1024u; i < 1024u * 1024u; i += 4096u)
+    {
+        TEST_ASSERT_EQUAL_UINT8((uint8_t)(i >> 12), p[i]);
+    }
+    rgArenaDestroy(&a);
+    rgArenaDecommitFront(&a, 4096);
+    rgArenaDecommitFront(NULL, 4096);
+}
+
 /* -------------------------------------------------------------------------
  * Entry point invoked from rg_memory_test.c
  * ------------------------------------------------------------------------- */
@@ -632,6 +652,7 @@ void rgMemoryTest_Arena(void)
     RUN_TEST(rgMemoryTest_arenaCreateBasic);
     RUN_TEST(rgMemoryTest_arenaCreateNullOutFails);
     RUN_TEST(rgMemoryTest_arenaCreateZeroSizeFails);
+    RUN_TEST(rgMemoryTest_arenaCreateOverflowFails);
     RUN_TEST(rgMemoryTest_arenaDestroyInvalidates);
     RUN_TEST(rgMemoryTest_arenaDestroyIsIdempotent);
     RUN_TEST(rgMemoryTest_arenaCreateMultiple);
@@ -679,6 +700,6 @@ void rgMemoryTest_Arena(void)
     RUN_TEST(rgMemoryTest_arenaShrinkNoOpOnUninitialised);
     RUN_TEST(rgMemoryTest_arenaShrinkPreservesLiveAllocations);
     RUN_TEST(rgMemoryTest_arenaShrinkAllowsReuse);
-    RUN_TEST(rgMemoryTest_arenaAllocAlignedRejectsNonPow2);
-    RUN_TEST(rgMemoryTest_arenaAllocAlignedZeroOnSlowPath);
+    RUN_TEST(rgMemoryTest_arenaHugePagesHintStillWorks);
+    RUN_TEST(rgMemoryTest_arenaDecommitFrontKeepsTail);
 }

@@ -193,9 +193,14 @@ int32_t rgFreeListCreateFromMemory(void* _buffer, uint64_t _bufferSize,
         return RGM_ERROR_ERR_TOO_SMALL;
     }
 
-    /* 16-byte alignment is required so block N inherits it for every N. */
-    RGM_ASSERT(((uintptr_t)_buffer & 15u) == 0
-               && "rgFreeListCreateFromMemory: buffer must be 16-byte aligned");
+    /* 16-byte alignment is required so block N inherits it for every N (and
+     * so the in-band link pointer is naturally aligned). Checked in release
+     * too: a misaligned buffer would silently hand out blocks that break the
+     * documented 16-byte guarantee. */
+    if (((uintptr_t)_buffer & 15u) != 0)
+    {
+        return RGM_ERROR_ERR_INVALID;
+    }
 
     rgm_freelist_install(_list, (uint8_t*)_buffer, (uint32_t)bs, _maxBlocks);
     return RGM_ERROR_OK;
@@ -253,6 +258,10 @@ void rgFreeListFree(FreeList* _list, void* _ptr)
             && "rgFreeListFree: pointer not block-aligned");
     RGM_ASSERT(_list->m_blocksFree < _list->m_maxBlocks
             && "rgFreeListFree: more frees than allocated blocks");
+    /* Lazy lists: a block at or past the bump watermark was never handed out; pushing it would
+     * make the bump path hand it out a second time while it also sits on the chain. */
+    RGM_ASSERT((uint8_t*)_ptr < _list->m_buffer + (uint64_t)_list->m_initHigh * _list->m_blockSize
+            && "rgFreeListFree: block was never allocated (past the lazy watermark)");
 
     /* Push _ptr onto the head: its link word points at the old head (0 when
      * the chain was empty, which then becomes the new end-of-chain sentinel).

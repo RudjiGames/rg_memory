@@ -178,15 +178,6 @@
 #   define RGM_UNALIGNED
 #endif
 
-/* -------------------------------------------------------------------------
- * Software prefetch
- *
- * Read-side, high temporal locality. Hints the CPU to start a load for the
- * given cache line so its latency overlaps with subsequent unrelated work.
- * Most useful in pipelined batch lookups where multiple independent walks
- * are in flight at once; harmless elsewhere (just a no-op hint).
- * ------------------------------------------------------------------------- */
-
 /* 8-byte copy that is safe under strict aliasing and never calls the CRT.
  * GCC/Clang expand the fixed-size builtin inline (even at -O0). MSVC does no
  * type-based alias analysis, so a plain uint64 move is fine; callers pass
@@ -196,6 +187,15 @@
 #else
 #   define RGM_COPY8(_dst, _src) (*(uint64_t*)(void*)(_dst) = *(const uint64_t*)(const void*)(_src))
 #endif
+
+/* -------------------------------------------------------------------------
+ * Software prefetch
+ *
+ * Read-side, high temporal locality. Hints the CPU to start a load for the
+ * given cache line so its latency overlaps with subsequent unrelated work.
+ * Most useful in pipelined batch lookups where multiple independent walks
+ * are in flight at once; harmless elsewhere (just a no-op hint).
+ * ------------------------------------------------------------------------- */
 
 #if defined(__GNUC__) || defined(__clang__)
 #   define RGM_PREFETCH_READ(_p) __builtin_prefetch((const void*)(_p), 0, 3)
@@ -447,7 +447,10 @@
      * we target. */
 
     typedef int32_t                 rgm_atomic_i32;
-    typedef int64_t                 rgm_atomic_i64;
+    /* aligned(8): the i386 ABI aligns int64_t to 4, so without it clang must assume a possibly split 64-bit
+     * operand and lowers every i64 atomic to an __atomic_*_8 libcall (-Watomic-alignment). All operands are
+     * naturally aligned 8-byte slots; no-op on 64-bit targets. */
+    typedef int64_t                 rgm_atomic_i64 __attribute__((aligned(8)));
     typedef void*                   rgm_atomic_ptr;
 
     static inline int32_t rgm_atomic_load_i32(const rgm_atomic_i32* _p)

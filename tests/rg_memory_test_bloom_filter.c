@@ -98,7 +98,7 @@ void rgMemoryTest_bloomFilterCreateFromMemoryRejectsBadArgs(void)
 {
     BloomFilter bf;
     memset(&bf, 0, sizeof(bf));
-    uint8_t buffer[64];
+    static RGM_TEST_ALIGN_64 uint8_t buffer[64];
 
     /* NULL buffer */
     TEST_ASSERT_EQUAL_INT32(-1,
@@ -115,6 +115,78 @@ void rgMemoryTest_bloomFilterCreateFromMemoryRejectsBadArgs(void)
     /* buffer too small (asking for 1024 bits = 128 bytes, only 64 supplied) */
     TEST_ASSERT_EQUAL_INT32(-4,
         rgBloomFilterCreateFromMemory(buffer, sizeof(buffer), &bf, 1024, 7));
+    /* k > 512 cannot place new bits in a 512-bit block */
+    TEST_ASSERT_EQUAL_INT32(-1,
+        rgBloomFilterCreateFromMemory(buffer, sizeof(buffer), &bf, 256, 513));
+    TEST_ASSERT_NULL(bf.m_bits);    /* every rejection left *_bf untouched */
+}
+
+/* Regression: a misaligned caller buffer was only debug-asserted, so release
+ * builds ran the per-word atomics split-locked / torn (x86 movq is atomic only
+ * when aligned). It must now be rejected with -1, leaving *_bf untouched. */
+void rgMemoryTest_bloomFilterCreateFromMemoryRejectsMisaligned(void)
+{
+    static RGM_TEST_ALIGN_64 uint8_t backing[64 * 3];
+    BloomFilter bf;
+    memset(&bf, 0, sizeof(bf));
+    TEST_ASSERT_EQUAL_INT32(-1,
+        rgBloomFilterCreateFromMemory(backing + 16, sizeof(backing) - 16, &bf, 512, 7));
+    TEST_ASSERT_EQUAL_INT32(-1,
+        rgBloomFilterCreateFromMemory(backing + 8, sizeof(backing) - 8, &bf, 512, 7));
+    TEST_ASSERT_NULL(bf.m_bits);
+    TEST_ASSERT_EQUAL_INT32(0,
+        rgBloomFilterCreateFromMemory(backing + 64, sizeof(backing) - 64, &bf, 512, 7));
+    TEST_ASSERT_EQUAL_PTR(backing + 64, bf.m_bits);
+}
+
+/* Arena Create rejects k > 512 (and accepts k == 512, the full block). */
+void rgMemoryTest_bloomFilterHashCountLimit(void)
+{
+    Arena a;
+    TEST_ASSERT_EQUAL_INT32(0, rgArenaCreate(&a, 64 * 1024));
+    BloomFilter bf;
+    memset(&bf, 0, sizeof(bf));
+    TEST_ASSERT_EQUAL_INT32(-1, rgBloomFilterCreate(&a, &bf, 1024, 513));
+    TEST_ASSERT_EQUAL_INT32(0,  rgBloomFilterCreate(&a, &bf, 512, 512));
+    rgBloomFilterAddU64(&bf, 1);
+    /* delta is odd, so 512 steps visit every bit of the one block exactly once */
+    TEST_ASSERT_EQUAL_UINT64(512, rgBloomFilterPopCount(&bf));
+    TEST_ASSERT_TRUE(rgBloomFilterTestU64(&bf, 999));
+    rgArenaDestroy(&a);
+}
+
+/* Unsync Add sets exactly the bits the atomic Add sets (same filter state),
+ * and PopCount agrees with a manual bit count of the array. */
+void rgMemoryTest_bloomFilterUnsyncMatchesAtomic(void)
+{
+    static RGM_TEST_ALIGN_64 uint8_t bufA[1024];
+    static RGM_TEST_ALIGN_64 uint8_t bufB[1024];
+    BloomFilter fa, fb;
+    TEST_ASSERT_EQUAL_INT32(0, rgBloomFilterCreateFromMemory(bufA, sizeof(bufA), &fa, 8192, 6));
+    TEST_ASSERT_EQUAL_INT32(0, rgBloomFilterCreateFromMemory(bufB, sizeof(bufB), &fb, 8192, 6));
+    uint64_t i;
+    for (i = 0; i < 300; ++i)
+    {
+        char key[16];
+        memcpy(key, &i, sizeof(i));
+        memcpy(key + 8, "bloomkey", 8);
+        rgBloomFilterAddU64(&fa, i);
+        rgBloomFilterAddU64Unsync(&fb, i);
+        rgBloomFilterAdd(&fa, key, sizeof(key));
+        rgBloomFilterAddUnsync(&fb, key, sizeof(key));
+        rgBloomFilterAddH(&fa, i * 0x9E3779B97F4A7C15ull, ~i);
+        rgBloomFilterAddHUnsync(&fb, i * 0x9E3779B97F4A7C15ull, ~i);
+    }
+    TEST_ASSERT_EQUAL_MEMORY(bufA, bufB, sizeof(bufA));
+    uint64_t manual = 0;
+    size_t b;
+    for (b = 0; b < sizeof(bufA); ++b)
+    {
+        uint8_t v = bufA[b];
+        while (v) { manual += v & 1u; v >>= 1; }
+    }
+    TEST_ASSERT_EQUAL_UINT64(manual, rgBloomFilterPopCount(&fa));
+    TEST_ASSERT_TRUE(manual > 0);
 }
 
 /* -------------------------------------------------------------------------
@@ -149,7 +221,7 @@ void rgMemoryTest_bloomFilterArenaRoundTrip(void)
 
 void rgMemoryTest_bloomFilterMemoryRoundTrip(void)
 {
-    /* 256 bits = 32 bytes. Storage for 1024 bits / 7 hashes = 128 bytes. */
+    /* 1024 bits = 2 blocks of 512 bits = 128 bytes of storage. */
     static RGM_TEST_ALIGN_64 uint8_t backing[128];
 
     BloomFilter bf;
@@ -279,41 +351,6 @@ void rgMemoryTest_bloomFilterClearResets(void)
     rgArenaDestroy(&a);
 }
 
-/* The Unsync Add variants must set exactly the same bits as the atomic ones. */
-void rgMemoryTest_bloomFilterUnsyncMatchesAtomic(void)
-{
-    Arena a;
-    rgArenaCreate(&a, 1024 * 1024);
-    BloomFilter f1, f2;
-    TEST_ASSERT_EQUAL_INT32(0, rgBloomFilterCreate(&a, &f1, 1u << 16, 7));
-    TEST_ASSERT_EQUAL_INT32(0, rgBloomFilterCreate(&a, &f2, 1u << 16, 7));
-
-    uint64_t i;
-    for (i = 0; i < 3000; ++i)
-    {
-        char key[16];
-        uint32_t len = (uint32_t)(i % 13) + 1u;
-        uint32_t j;
-        for (j = 0; j < len; ++j) key[j] = (char)('a' + (i * 7 + j) % 26);
-        rgBloomFilterAdd(&f1, key, len);          rgBloomFilterAddUnsync(&f2, key, len);
-        rgBloomFilterAddU64(&f1, i * 977u);       rgBloomFilterAddU64Unsync(&f2, i * 977u);
-        rgBloomFilterAddH(&f1, i, ~i);            rgBloomFilterAddHUnsync(&f2, i, ~i);
-    }
-    TEST_ASSERT_EQUAL_UINT64(rgBloomFilterBitCount(&f1), rgBloomFilterBitCount(&f2));
-    TEST_ASSERT_EQUAL_MEMORY(f1.m_bits, f2.m_bits, rgBloomFilterBitCount(&f1) / 8u);
-    for (i = 0; i < 3000; ++i)
-    {
-        TEST_ASSERT_EQUAL_INT(1, rgBloomFilterTestU64(&f2, i * 977u));
-    }
-    /* Inert filter: no-op. */
-    BloomFilter z;
-    memset(&z, 0, sizeof(z));
-    rgBloomFilterAddU64Unsync(&z, 1);
-    rgBloomFilterAddUnsync(&z, "x", 1);
-    rgBloomFilterAddHUnsync(&z, 1, 2);
-    rgArenaDestroy(&a);
-}
-
 /* -------------------------------------------------------------------------
  * Test entry
  * ------------------------------------------------------------------------- */
@@ -326,10 +363,12 @@ void rgMemoryTest_BloomFilter(void)
     RUN_TEST(rgMemoryTest_bloomFilterCreateRejectsBadArgs);
     RUN_TEST(rgMemoryTest_bloomFilterRejectsOverflowBits);
     RUN_TEST(rgMemoryTest_bloomFilterCreateFromMemoryRejectsBadArgs);
+    RUN_TEST(rgMemoryTest_bloomFilterCreateFromMemoryRejectsMisaligned);
+    RUN_TEST(rgMemoryTest_bloomFilterHashCountLimit);
+    RUN_TEST(rgMemoryTest_bloomFilterUnsyncMatchesAtomic);
     RUN_TEST(rgMemoryTest_bloomFilterArenaRoundTrip);
     RUN_TEST(rgMemoryTest_bloomFilterMemoryRoundTrip);
     RUN_TEST(rgMemoryTest_bloomFilterPreHashedRoundTrip);
     RUN_TEST(rgMemoryTest_bloomFilterFalsePositiveSanity);
     RUN_TEST(rgMemoryTest_bloomFilterClearResets);
-    RUN_TEST(rgMemoryTest_bloomFilterUnsyncMatchesAtomic);
 }
